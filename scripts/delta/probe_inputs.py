@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import re
 import sys as _sys
 from pathlib import Path
 from typing import Any, Optional, Tuple
@@ -78,7 +79,7 @@ def _read_json_or(path: Path, default):
     """Fail-open read: returns default on any IO / parse failure."""
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+    except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError, OSError):  # ISS-096
         return default
 
 
@@ -96,7 +97,7 @@ def _read_json_status(path: Path) -> Tuple[Any, bool]:
     """
     try:
         return json.loads(path.read_text(encoding="utf-8")), True
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+    except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError, OSError):  # ISS-096
         return {}, False
 
 
@@ -210,9 +211,22 @@ def _latest_statement_period(financial_data: dict) -> Optional[str]:
     periods = [
         r["report_period"]
         for r in rows
-        if isinstance(r, dict) and isinstance(r.get("report_period"), str)
+        if isinstance(r, dict) and _is_iso_day(r.get("report_period"))
     ]
     return max(periods) if periods else None
+
+
+def _is_iso_day(value) -> bool:
+    """Only an ISO calendar date is a period: `max()` over raw strings put
+    "unknown" after every date and masked a new quarter (loop-20261111
+    ISS-103)."""
+    if not (isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value)):
+        return False
+    try:
+        datetime.date.fromisoformat(value)        # a real calendar day, not 2026-99-99
+    except ValueError:
+        return False
+    return True
 
 
 def _latest_earnings_period(earnings_data: dict) -> Optional[str]:
@@ -229,21 +243,58 @@ def _latest_earnings_period(earnings_data: dict) -> Optional[str]:
     periods = []
     if isinstance(ear, dict):
         rp = ear.get("report_period")
-        if isinstance(rp, str):
+        if _is_iso_day(rp):
             periods.append(rp)
     elif isinstance(ear, list):
         for r in ear:
-            if isinstance(r, dict) and isinstance(r.get("report_period"), str):
+            if isinstance(r, dict) and _is_iso_day(r.get("report_period")):
                 periods.append(r["report_period"])
     return max(periods) if periods else None
+
+
+# 07 more than this many days past 02's latest statement period means the
+# statements lag a quarter the issuer has already reported. Measured on the
+# local corpus (54 runs, 2026-11-11): same quarter = 22-46 days (FMP writes
+# the announcement date; FDS writes the quarter-end, i.e. 0), one quarter
+# behind = 104-197 days; a lagging 02 under FDS's quarter-end form is ~91.
+# A false positive costs one extra `full` run; a miss carries a pre-print
+# score forward.
+STATEMENTS_LAG_DAYS = 80
+
+
+def _statements_lag_reported_quarter(fin_period: Optional[str],
+                                     earn_period: Optional[str]) -> bool:
+    """True when 07's latest period is a whole quarter past 02's latest
+    statement period — the statements API has not caught up with a quarter
+    the issuer has reported (feedback 2026-11-11 #1). Unparseable → False:
+    the 02 fail-closed paths already cover an unreadable 02, and 07 is a
+    supplementary signal whose absence is benign."""
+    import datetime as _dt
+    try:
+        fin = _dt.date.fromisoformat(str(fin_period)[:10])
+        earn = _dt.date.fromisoformat(str(earn_period)[:10])
+    except ValueError:  # fail-open-ok: no lag signal; the 02 comparison still decides
+        return False
+    return (earn - fin).days > STATEMENTS_LAG_DAYS
+
+
+def _reported_quarter_02_lacks(fin_period: Optional[str], cur_earn_period: Optional[str],
+                               prior_earn_period: Optional[str]) -> bool:
+    """07 moved since the prior run (a dateless prior 07 counts as moved) AND
+    sits a whole quarter past 02's latest statement period. The ONE predicate
+    both the BQ tier and events Gate 6 use when 02 is unchanged."""
+    return bool(cur_earn_period and cur_earn_period != prior_earn_period
+                and _statements_lag_reported_quarter(fin_period, cur_earn_period))
 
 
 def _new_quarter_since_prior(report_dir: Path, prior_dir: Optional[Path]) -> bool:
     """True when a new fiscal quarter was reported since the prior thesis run,
     judged by the SOURCE-STABLE 02 income-statement quarter-end `report_period`.
 
-    Events-reuse Gate 6. Keys off 02 ONLY — deliberately NOT 07 earnings (see
-    below). Compares the current run against the prior THESIS run.
+    Events-reuse Gate 6. Keys off 02 — 07 earnings counts only through the
+    bounded exception at the end (`_reported_quarter_02_lacks`: 07 moved AND
+    sits more than STATEMENTS_LAG_DAYS past 02, i.e. the statements lag a
+    reported quarter). Compares the current run against the prior THESIS run.
 
     **Why 02-only (CRDO 2026-05-28 source-drift fix).** 07_earnings.report_period
     is NOT source-stable: Financial Datasets emits the fiscal quarter-END date,
@@ -256,7 +307,8 @@ def _new_quarter_since_prior(report_dir: Path, prior_dir: Optional[Path]) -> boo
     quarter, so it is the authoritative signal. Dropping the 07 consult loses no
     real coverage: a bare earnings ANNOUNCEMENT before the 10-Q files has no new
     financials, and the post-announcement estimate revisions trip the estimates
-    gate (Gate 2) → rerun anyway. Mirrors the BQ-tier new_earnings_release
+    gate (Gate 2) → rerun anyway. (Except when 02 itself lags a reported
+    quarter — the bounded exception above, feedback 2026-11-11 #1.) Mirrors the BQ-tier new_earnings_release
     source-drift guard (both detectors now key off 02, not the drifting 07).
 
     **02 fail-CLOSED (to rerun).** On a delta run, if the 02 income period can't
@@ -278,7 +330,15 @@ def _new_quarter_since_prior(report_dir: Path, prior_dir: Optional[Path]) -> boo
     cur_fp, prior_fp = _latest_statement_period(cur_fin), _latest_statement_period(prior_fin)
     if cur_fp is None or prior_fp is None:
         return True  # fail-closed-to-rerun: can't establish the authoritative 02 period
-    return cur_fp != prior_fp
+    if cur_fp != prior_fp:
+        return True
+    # 02 unchanged: 07 is drift-prone, so it counts only when it changed AND
+    # sits a whole quarter past the statements (a reported quarter 02 lacks).
+    cur_ep = _latest_earnings_period(
+        _read_json_or(report_dir / "data" / "07_earnings.json", {}))
+    prior_ep = _latest_earnings_period(
+        _read_json_or(prior_dir / "data" / "07_earnings.json", {}))
+    return _reported_quarter_02_lacks(cur_fp, cur_ep, prior_ep)
 
 
 def build_bq_tier_inputs(
@@ -378,8 +438,24 @@ def build_bq_tier_inputs(
     # score and is correctly caught as `partial` via the estimates-hash gate,
     # not `full`. Mirrors the events-reuse Gate 6 fix (both detectors key off
     # 02, not the drifting 07). See rules/units.md / delta spec.
+    #
+    # Exception (feedback 2026-11-11 #1): a 07 a whole quarter past the
+    # statements is not drift — the statements API lags a quarter the issuer
+    # has already reported. Keeping the trigger forces one `full` (it fires
+    # only on the run where 07 changed), where suppressing it carried a
+    # pre-print fundamental score forward as `partial`/`no_op`.
     if cur_fin_period and prior_fin_period and cur_fin_period == prior_fin_period:
-        new_earnings_release = False
+        if _reported_quarter_02_lacks(cur_fin_period, cur_earn_period,
+                                      prior_earn_period):
+            new_earnings_release = True
+            import sys as _sys
+            print(f"NOTE: earnings report {cur_earn_period} is a quarter past "
+                  f"the latest statements ({cur_fin_period}) — the statements "
+                  f"API lags a reported quarter; tier forced to full. TTM and "
+                  f"statement-based scores still end at {cur_fin_period}; say "
+                  f"so wherever they are used.", file=_sys.stderr)
+        else:
+            new_earnings_release = False
 
     # Estimates hash — fail-open-to-changed on an unreadable required artifact
     # (a read failure must not masquerade as "unchanged"); see _estimates_changed.
@@ -503,6 +579,8 @@ def build_events_reuse_inputs(
     # Prior catalysts + schema version
     if prior_events_path is not None and prior_events_path.exists():
         prior_doc = _read_json_or(prior_events_path, {})
+        if not isinstance(prior_doc, dict):
+            prior_doc = {}  # schema "" -> the schema gate forces a rerun (ISS-008)
         prior_catalysts = prior_doc.get("catalyst_calendar") or []
         schema_version = (
             prior_doc.get("meta", {}).get("output_version", "")

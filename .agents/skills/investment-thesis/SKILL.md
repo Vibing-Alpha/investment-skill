@@ -630,6 +630,7 @@ REPORT_DIR=$("$PYBIN" -m scripts.delta.resolver allocate-bq-run --ticker "$TICKE
       "$REPORT_DIR/data/fcf_inputs.json" \
       "$REPORT_DIR/data/peer_multiples.json" \
       "$REPORT_DIR/data/reverse_dcf.json" \
+      "$REPORT_DIR/data/share_basis.json" \
       "$REPORT_DIR/alpha_scan.json" \
       "$REPORT_DIR/.alpha_status.json" || exit 1
 # (closing round-15 F4: alpha artifacts are THIS run's products too — a
@@ -656,13 +657,24 @@ REPORT_DIR=$("$PYBIN" -m scripts.delta.resolver allocate-bq-run --ticker "$TICKE
   --macro-json "$REPORT_DIR/data/09_macro_rates.json" \
   --output "$REPORT_DIR/data/fcf_inputs.json" || true
 
+# Share basis for any HAND multiple (plan 2026-11-12, ISS-081): may the agent
+# multiply the current price by the reported share count / divide it by TTM
+# EPS? The producers above can stop earlier for another reason, so their
+# failure codes do not answer this. A refusing verdict is data (exit 0); only
+# a crash exits non-zero, and this block has no `set -e`, so it exits here.
+"$PYBIN" -m scripts.corporate_actions share-basis --ticker "$TICKER" \
+  --price-json "$REPORT_DIR/data/01_price_data.json" \
+  --financial-json "$REPORT_DIR/data/02_financial_data.json" \
+  --output "$REPORT_DIR/data/share_basis.json" \
+  || { echo "FATAL: share-basis producer crash — no verdict for the hand multiples; do not proceed" >&2; exit 1; }
+
 # Genuine-crash guard: each producer MUST have written THIS run's artifact (we
 # rm'd stale ones above) carrying a `status` key (ok | ok_with_warnings |
 # partial | error — the guard accepts any value). A missing/unparseable/
 # status-less file is a real crash, NOT a DL4 fail-close.
 # (Deliberately a bare structural check — NOT the typed loader, which rejects
 # the null-FCF error artifact that fail-close legitimately produces.)
-for f in historical_multiples.json fcf_inputs.json; do
+for f in historical_multiples.json fcf_inputs.json share_basis.json; do
   "$PYBIN" -c "import json,sys; d=json.load(open('$REPORT_DIR/data/$f', encoding='utf-8')); sys.exit(0 if isinstance(d,dict) and 'status' in d else 1)" \
     || { echo "FATAL: $REPORT_DIR/data/$f missing/unparseable/status-less — producer crash, not a DL4 fail-close" >&2; exit 1; }
 done
@@ -739,6 +751,13 @@ PYBIN="$PWD/.venv/bin/python"; [ -x "$PYBIN" ] || PYBIN="$PWD/.venv/Scripts/pyth
 TICKER="<TICKER>"
 REPORT_DIR=$("$PYBIN" -m scripts.delta.resolver allocate-bq-run --ticker "$TICKER")
 [ -n "$REPORT_DIR" ] || { echo "FATAL: could not resolve REPORT_DIR — every path below would be built from an EMPTY variable, and on a root session (Cowork) that writes the run into / with exit 0 instead of failing" >&2; exit 1; }
+# Mark this session's thesis NOT completed BEFORE replacing it: a same-session
+# rerun otherwise writes a new investment_thesis.json under the earlier run's
+# completed=true, and any failure below (price stamp, CE, summary gate) leaves
+# the resolver serving the rejected file. Step 7 restores completed on success.
+"$PYBIN" -m scripts.delta.run_meta write --run-dir "$REPORT_DIR" --ticker "$TICKER" \
+      --skill investment-thesis --no-completed \
+      || { echo "FATAL: could not mark the thesis section not-completed — nothing was cleared; fix run_meta.json before re-running" >&2; exit 1; }
 "$PYBIN" -m scripts.clear_stale "$REPORT_DIR/valuation.json" "$REPORT_DIR/technical.json" \
       "$REPORT_DIR/investment_thesis.json" "$REPORT_DIR/thesis_summary.md" \
       || exit 1
@@ -923,7 +942,10 @@ than depend on the synthesis agent reliably emitting them (a fresh run
 once produced an artifact with no `meta` and aborted Step 6.4), the
 orchestrator stamps the three required fields deterministically —
 mirroring `assemble.py` for `bq_analysis.json`. The stamper is idempotent
-and preserves any agent-emitted `meta.current_price` / `current_price_source`.
+and preserves any agent-emitted `meta.current_price` / `current_price_source`
+— after checking that `current_price` is this run's `snapshot.price` (to the
+cent). A different price exits 1: ER and CE were computed on the wrong anchor,
+so re-run the synthesis step.
 If either block below exits non-zero, STOP and surface the error.
 
 ```bash
@@ -940,7 +962,7 @@ REPORT_DIR=$("$PYBIN" -m scripts.delta.resolver allocate-bq-run --ticker "$TICKE
 if ! "$PYBIN" -m scripts.thesis.stamp_thesis_meta \
   --report-dir "$REPORT_DIR" \
   --ticker "$TICKER"; then
-  echo "[fatal] stamp_thesis_meta failed — meta would be missing/invalid at Step 6.4. Aborting." >&2
+  echo "[fatal] stamp_thesis_meta failed — the FATAL line above names why (missing/invalid meta, or a current_price that is not the snapshot price). Aborting." >&2
   exit 1
 fi
 ```
@@ -1048,6 +1070,12 @@ skip Phases 2-4; the same applies to every `AskUserQuestion` below. What must
 not happen is the analysis proceeding without the user's choice, and a text
 question satisfies that (feedback 2026-08-30 investment-thesis ⑥).
 
+**A missing reply is not a choice.** When no reply can come (an unattended
+run), take the option that changes nothing — 0 (skip) here, `n` at the
+Step 1 cascade prompt — and say `defaulted: no reply` in the run summary,
+never that the user chose it. Phases 2-4 need the owner's variant view, so an
+unattended run never invents one (feedback 2026-11-11 #9).
+
 On user selection:
 
 - **Phase 2 — Hypothesis Articulation:** walk through the four
@@ -1112,13 +1140,16 @@ Record alpha state for Step 7's run_meta. Write
 }
 ```
 
-When Phase 2-4 is skipped (no candidates OR user chose 0):
+When Phase 2-4 is skipped (no candidates, the user chose 0, or no reply came),
+with `skip_reason` naming which — `no_candidates`, `user_skipped` or
+`no_reply`:
 
 ```json
 {
   "phase_1_ran": true,
   "candidates_found": 0,
   "user_selected": null,
+  "skip_reason": "no_candidates",
   "phases_completed": ["phase_1"],
   "verdict_rating": null
 }

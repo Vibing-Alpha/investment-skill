@@ -792,7 +792,10 @@ def _copy_if_absent(src: Path, dst: Path) -> bool:
     if dst.exists():
         print(f"  • {dst.name} already exists — left untouched.")
         return False
-    shutil.copyfile(src, dst)
+    # Atomic: an interrupted copy leaves NO file, so the exists() skip above
+    # can never adopt a half-written personal config (loop-20261111 ISS-026).
+    from scripts.cli_utils import copy_file_atomic
+    copy_file_atomic(src, dst)
     print(f"  • created {dst.name} from {src.name}")
     return True
 

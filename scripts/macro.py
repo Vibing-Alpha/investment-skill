@@ -21,6 +21,10 @@ from scripts.sources.yahoo_finance import fetch_yahoo_quote_result
 from scripts.sources.adapter_result import ErrorCode
 from scripts.delta.calendar import last_closed_trading_day
 from scripts.indicators import merge_adjusted_closes
+# Moved to corporate_actions (plan 2026-11-12 ISS-081): one parser for the
+# split events macro reads and the record fetch persists. All three names
+# stay bound here — _load_rates_from_disk reads _ET directly.
+from scripts.corporate_actions import _ET, _et_date_iso, _parse_split_events  # noqa: F401
 from scripts.price_structure import (
     INDICATOR_SLICE_SESSIONS,
     compute_cohort_recovery,
@@ -34,7 +38,6 @@ from scripts.price_structure import (
 
 MARKET_INDICES = ["SPY", "QQQ", "^DJI"]
 VIX_TICKER = "^VIX"
-_ET = ZoneInfo("America/New_York")
 MAX_EVENT_STALENESS_SESSIONS = 10   # user parameter 2026-08-09
 
 # Price provenance defaults for every failure-path status dict — keys are
@@ -50,15 +53,6 @@ _NO_PRICE_PROVENANCE = {
 }
 
 
-def _et_date_iso(epoch):
-    """ET calendar date (ISO) for an epoch-seconds timestamp, else None."""
-    if isinstance(epoch, bool) or not isinstance(epoch, (int, float)):
-        return None
-    try:
-        return (datetime.fromtimestamp(epoch, tz=timezone.utc)
-                .astimezone(_ET).date().isoformat())
-    except (OverflowError, OSError, ValueError):
-        return None
 TREASURY_10Y = "^TNX"
 # ^FVX is the 5-Year Treasury yield (Yahoo Finance lacks a 2Y ticker).
 # Historically this was emitted as ``us_2y`` with ``spread_10y_2y`` — a
@@ -149,7 +143,8 @@ def ticker_indicator_status(*, price_status, ohlcv, fetched: bool) -> dict:
             "compacted_interior_bars": max(0, len(merged) - n)}
 
 
-def _compute_ticker_indicators(ohlcv, current_price, bench_returns=None):
+def _compute_ticker_indicators(ohlcv, current_price, bench_returns=None, *,
+                               ticker_3m_return=None):
     """Run-day indicator block from raw OHLCV — reuses scripts.indicators (DRY).
 
     Returns the indicators.json-shaped block, or None when there are fewer
@@ -200,15 +195,17 @@ def _compute_ticker_indicators(ohlcv, current_price, bench_returns=None):
     # NEUTRAL data — no rotation/threshold logic here; the injected
     # strategy.yaml principle interprets it. When bench_returns is None
     # (non-portfolio callers / existing unit tests) the keys are NOT emitted
-    # (additive). `closes` is the adj-or-raw series built above.
+    # (additive). Both legs are 63-session returns read from the SAME two
+    # session dates (loop-20261111 ISS-102): the caller computes the ticker
+    # leg with `_session_return` over the market calendar and passes it in,
+    # exactly as `_bench_3m` computes the benchmark leg.
     if bench_returns is not None:
-        ticker_3m_ret = _pct_return(closes, 63)
+        ticker_3m_ret = ticker_3m_return
         for key, bench in (("rs_vs_spy_3m", "SPY"), ("rs_vs_qqq_3m", "QQQ")):
             bench_ret = bench_returns.get(bench)
             if ticker_3m_ret is None:
-                # Defensive / gate-subsumed: a <64-bar ticker already returned
-                # None above (74-bar gate). Kept so a lowered gate can't crash
-                # (also: a zero prior-close data error makes _pct_return None → here).
+                # The ticker's own endpoint session has no usable close, or
+                # its history does not reach 63 sessions back.
                 result[key] = "insufficient_data"
             elif bench_ret is None:
                 result[key] = None  # that benchmark unavailable
@@ -235,107 +232,131 @@ def _sma_rounded(closes, period):
     return round(sum(closes[-period:]) / period, 2)
 
 
-def _pct_return(closes, days: int = 63):
-    """Percent return over `days` SESSIONS, read from the two endpoints of a
-    position-preserving close series.
+def _market_calendar(raw, anchor_iso):
+    """Sorted ISO sessions <= anchor that >= 2 of SPY / QQQ / ^DJI carry.
 
-    Returns None when the series is shorter than days+1, or when either
-    endpoint is not finite-positive — never raises.
-    [Calc: (c[-1] / c[-1-days] - 1) * 100]
-
-    Endpoints, not a filtered bar count (fix 2026-09-03). The series used to
-    be compacted to its finite-POSITIVE values and THEN indexed by position,
-    so a dropped interior bar did not shorten the window — it slid the
-    denominator one session further back. A ticker missing one close measured
-    a 64-session return against a gap-free benchmark's 63, and `rs_vs_*_3m`
-    is the difference of the two: measured 5.1670% -> 5.2512% on a smooth
-    synthetic, and the error is one session's return, so it is unbounded.
-    Yahoo served `close: null` on 2026-08-28 for 8 of the 20 symbols in a
-    single /portfolio run, so this was live on real decision numbers.
-
-    A corrupt bar in the MIDDLE now correctly changes nothing (only the
-    endpoints are read); a corrupt ENDPOINT fails closed instead of silently
-    substituting its neighbour. Finite-positive is still the gate — closes
-    are prices, and one 0/negative endpoint previously emitted an extreme
-    numeric return (e.g. -17500%). Same contract as
-    indicators._sanitize_closes, applied per endpoint.
+    Consensus of the 3 broad indices (>=2-of-3 vote) — a single-index
+    source would let one vendor gap delete a real session (and a below-
+    level close on that session would vanish, fabricating a false
+    "active" hold that authorizes an entry). With fewer than 3 index series
+    completeness is UNPROVEN: a 2-source "vote" is an intersection, so one
+    vendor gap would delete a real session. Money-path rule: no proven
+    calendar -> [] -> every fact read through it is unknown.
     """
-    def _usable(c):
-        return (isinstance(c, (int, float)) and not isinstance(c, bool)
-                and math.isfinite(c) and c > 0)
+    sets = []
+    for idx in ("SPY", "QQQ", "^DJI"):
+        tr = raw.get(("index", idx))
+        oh = tr[1] if tr and isinstance(tr[1], dict) else {}
+        ds = {d for d in (_et_date_iso(ts) for ts in
+                          (_anchored_ohlcv(oh, anchor_iso).get("timestamp") or []))
+              if d is not None}
+        if ds:
+            sets.append(ds)
+    if len(sets) != 3:
+        return []
+    return sorted(d for d in set.union(*sets) if sum(d in x for x in sets) >= 2)
 
-    if len(closes) <= days:
+
+def _closes_by_session(ohlcv, anchor_iso, *, adjusted):
+    """``{session_iso: close}`` for bars dated <= anchor with a usable close.
+
+    Indexing by DATE is what keeps a window honest over a gapped series
+    (loop-20261111 ISS-101 / ISS-102): a close that is null and a bar that
+    is missing altogether both leave the same hole, and a window built from
+    sessions sees the hole instead of reaching one session further back.
+    ``adjusted=True`` merges close/adjclose position by position first (the
+    same merge the ticker indicators and the benchmark use), then dates.
+    A later bar dated on the same session overwrites an earlier one.
+
+    Bars dated after the anchor (the live partial bar) are excluded — the
+    clock-mix hazard of feedback 2026-06-11 #2, where a live pre-market VIX
+    was compared with prior-close indices. Known limitation (deliberate,
+    anti-ratchet): last_closed_trading_day() counts today only after 16:00
+    ET, so on the ~3 early-close days a year the anchor lags one session
+    between ~13:00-16:00 ET — a consistent lag across all inputs, not a mix.
+    """
+    from scripts.indicators import _fin_pos
+    if not isinstance(ohlcv, dict):
+        return {}
+    ts = list(ohlcv.get("timestamp") or [])
+    close = list(ohlcv.get("close") or [])
+    if adjusted:
+        close = merge_adjusted_closes(close, list(ohlcv.get("adjclose") or []))
+    out = {}
+    for t, c in zip(ts, close):
+        d = _et_date_iso(t)
+        if d is None or d > anchor_iso:
+            continue
+        if _fin_pos(c):
+            out[d] = c
+        else:
+            # The later bar of a session wins even when it is unusable: an
+            # earlier value must not survive the vendor's own correction.
+            out.pop(d, None)
+    return out
+
+
+def _window_sessions(sessions, anchor_iso, n):
+    """The last ``n`` calendar sessions ending at the anchor, else None."""
+    if n < 1 or anchor_iso not in sessions:
         return None
-    last, prior = closes[-1], closes[-1 - days]
-    if not (_usable(last) and _usable(prior)):
+    end = sessions.index(anchor_iso) + 1
+    if end < n:
         return None
-    return (last / prior - 1) * 100.0
+    return sessions[end - n:end]
 
 
-def _bench_3m(raw, idx, anchor_iso):
-    """3-month % return for a market index from its fetched 1y closes;
-    None when the index fetch is missing/insufficient (rs falls back to null).
+def _exact_sma(by_session, sessions, anchor_iso, n):
+    """Mean close over the exact ``n``-session window, rounded to 2 dp.
+
+    None unless EVERY session in the window has a close — a hole is never
+    skipped, because skipping it pulls the window one session further back.
+    """
+    window = _window_sessions(sessions, anchor_iso, n)
+    if window is None or any(d not in by_session for d in window):
+        return None
+    return round(sum(by_session[d] for d in window) / n, 2)
+
+
+def _session_return(by_session, sessions, anchor_iso, days=63):
+    """Percent return from the session ``days`` calendar sessions before the
+    anchor to the anchor, read from those two DATED endpoints only.
+    [Calc: (c[anchor] / c[anchor - days sessions] - 1) * 100]
+    None when either endpoint has no usable close; interior sessions are not
+    read, so a hole between them changes nothing.
+    """
+    window = _window_sessions(sessions, anchor_iso, days + 1)
+    if window is None:
+        return None
+    first, last = by_session.get(window[0]), by_session.get(window[-1])
+    if first is None or last is None:
+        return None
+    return (last / first - 1) * 100.0
+
+
+def _bench_3m(raw, idx, anchor_iso, sessions):
+    """63-session % return for a market index, read from two session DATES:
+    the anchor and the calendar session 63 before it. None when either has
+    no usable close, or the index fetch is missing (rs falls back to null).
 
     Anchored to the last completed ET session (same rationale as
-    _anchored_ohlcv): rs_vs_*_3m compares this to ticker returns computed
-    from anchored series — an unanchored benchmark would mix today's live
-    partial bar into one side of the subtraction."""
+    _anchored_ohlcv): rs_vs_*_3m compares this to the ticker's return over
+    the SAME two dates. Counting rows instead let a benchmark missing one
+    whole interior bar measure 64 sessions against the ticker's 63
+    (loop-20261111 ISS-102: rs_vs_spy_3m 0.0 -> -100.0, status PASSED); a
+    hole in the INDEX moves every ticker's rs_vs_*_3m at once.
+
+    Adjusted-close basis, same merge as the ticker leg: a raw-close
+    benchmark understates SPY/QQQ by every distribution in the window,
+    biasing rs_vs_*_3m (cold review 2026-06-11 R1 HIGH-4). Finite-positive
+    is the gate per endpoint: a corrupt 0-value bar previously produced a
+    -100% benchmark return and a fabricated +100% rs_vs_* fact."""
     triple = raw.get(("index", idx))
     # isinstance guard: index slots hold the OHLCV dict post-#2 refactor, but
     # the future-exception fallback still stores (None, [], status) — a LIST.
     ohlcv = triple[1] if triple and isinstance(triple[1], dict) else {}
-    ohlcv = _anchored_ohlcv(ohlcv, anchor_iso)
-    # Adjusted-close basis, same merge as _compute_ticker_indicators: RS
-    # facts compare ticker returns (adjclose-based) to this benchmark — a
-    # raw-close benchmark understates SPY/QQQ by every distribution in the
-    # window, biasing rs_vs_*_3m (cold review 2026-06-11 R1 HIGH-4).
-    from scripts.indicators import merge_adjusted_closes, _fin_pos
-    raw_close = list(ohlcv.get("close") or [])
-    adj = list(ohlcv.get("adjclose") or [])
-    # Shared merge + finite-positive filter (cold-round finding): a corrupt
-    # 0-value benchmark bar previously produced a -100% benchmark return →
-    # a fabricated +100% rs_vs_* fact. Unusable bars are dropped, matching
-    # the ticker path's treatment.
-    # NOT pre-filtered: `_pct_return` reads the two ENDPOINTS of a
-    # position-preserving series, so compacting here would reintroduce on the
-    # benchmark leg exactly the span drift that function was fixed to remove
-    # (2026-09-03) — and the drift matters most when the INDEX is the series
-    # with the hole, because then every ticker's rs_vs_*_3m moves at once.
-    return _pct_return(merge_adjusted_closes(raw_close, adj), 63)
-
-
-def _anchored_series(ohlcv, anchor_iso):
-    """(close_at_anchor, closes_through_anchor) from ts-aligned OHLCV.
-
-    Anchors regime inputs to the last COMPLETED ET session (feedback
-    2026-06-11 #2): ^VIX quotes nearly 24h on Cboe, so pre-market its meta
-    quote AND its current-day partial bar are live while index quotes still
-    show the prior close — a clock mix that flipped risk_off to risk_on.
-    Everything dated after the anchor (the live partial bar) is excluded
-    from both the anchored close and the MA window.
-
-    Known limitation (deliberate, anti-ratchet): last_closed_trading_day()
-    counts today only after 16:00 ET, so on the ~3 US early-close days/year
-    the anchor lags one session between ~13:00-16:00 ET. That is a
-    CONSISTENT lag across all inputs — not the clock mix this fixes — and
-    an early-close calendar is machinery without a named real failure.
-    """
-    closes_thru, close_at = [], None
-    from scripts.indicators import _fin_pos
-    for ts_i, c in zip(ohlcv.get("timestamp") or [], ohlcv.get("close") or []):
-        # Round-20 F2: gate on finite-POSITIVE, not just non-None — a
-        # provider missing-value drift encoded as numeric 0.0 previously
-        # entered the series and read as a subdued VIX close (0.0 < ma20),
-        # flipping the deterministic regime to risk_on.
-        if not _fin_pos(c):
-            continue
-        d = _et_date_iso(ts_i)
-        if d is None or d > anchor_iso:
-            continue
-        closes_thru.append(c)
-        if d == anchor_iso:
-            close_at = c
-    return close_at, closes_thru
+    return _session_return(_closes_by_session(ohlcv, anchor_iso, adjusted=True),
+                           sessions, anchor_iso, 63)
 
 
 def _anchor_coverage(timestamps, closes, anchor_iso):
@@ -345,7 +366,7 @@ def _anchor_coverage(timestamps, closes, anchor_iso):
     dated exactly on the anchor session; `last_bar_session` is the newest
     session on-or-before the anchor that carries one (None if there is
     none). Bars dated AFTER the anchor — the live partial bar — are ignored
-    on both counts, matching `_anchored_series` / `_anchored_ohlcv`.
+    on both counts, matching `_closes_by_session` / `_anchored_ohlcv`.
 
     This answers ONE question: does this symbol's own bar series reach the
     anchor. For a TICKER that is only half of what makes its price-structure
@@ -369,7 +390,7 @@ def _anchor_coverage(timestamps, closes, anchor_iso):
 
     The caller supplies the close series so this answers exactly the
     question its consumer asks: indices/VIX pass RAW closes (what
-    `_anchored_series` builds `regime_inputs` from), tickers pass the
+    `_closes_by_session` builds `regime_inputs` from), tickers pass the
     adjusted-merged series (what `compute_ticker_price_structure` sees).
     Passing a different series would make `last_bar_session` describe a
     series other than the one its block was built from.
@@ -392,7 +413,7 @@ def _anchor_coverage(timestamps, closes, anchor_iso):
 def _anchored_ohlcv(ohlcv, anchor_iso):
     """OHLCV dict filtered to bars dated <= anchor (drops the live partial bar).
 
-    Same clock hazard as _anchored_series (feedback 2026-06-11 #2), applied
+    Same clock hazard as the anchored regime inputs (feedback 2026-06-11 #2), applied
     to the FULL bar arrays: run-day ticker indicators (volume ratio, MACD,
     RSI, price/volume classification) feed the authoritative #2/#3
     entry/reduce gates in prompts/portfolio-decide.md, and during market
@@ -441,7 +462,8 @@ def _fetch_chart_ohlcv(ticker, range_param="6mo", interval="1d"):
        "error_detail": str|None}
     """
     status = {"status": "PASSED", "error_code": None, "error_detail": None}
-    empty = {"close": [], "high": [], "low": [], "volume": [], "adjclose": [], "timestamp": []}
+    empty = {"close": [], "high": [], "low": [], "volume": [], "adjclose": [],
+             "timestamp": [], "splits": None}
     try:
         chart_result = fetch_yahoo_quote_result(
             ticker, range_param=range_param, interval=interval,
@@ -469,6 +491,28 @@ def _fetch_chart_ohlcv(ticker, range_param="6mo", interval="1d"):
 
         chart = chart_result.data
         meta = chart.get("meta", {})
+        # Every position, NAV and order amount here is in USD. A quote the
+        # vendor states in another currency (GBp pence for an LSE line) is
+        # not a USD price — it used to pass through unchanged under PASSED
+        # (loop-20261111 ISS-030). No conversion: the system is US-listed
+        # only, so the price is withheld and the held-ticker price gate stops
+        # the run. An ABSENT currency is left as before.
+        # A PRESENT currency must normalize to USD — an empty, null or
+        # non-string value is not a confirmed USD quote (ISS-032). One rule:
+        # sources.common.normalize_currency.
+        from scripts.sources.common import normalize_currency
+        if "currency" in meta and normalize_currency(meta.get("currency")) != "USD":
+            _ccy = meta.get("currency")
+            status = {
+                "status": "FAILED",
+                "error_code": ErrorCode.SHAPE_MISMATCH.value,
+                "error_detail": (f"quote currency is {_ccy!r}, not a confirmed "
+                                 f"USD — this system values every position in USD"),
+                **_NO_PRICE_PROVENANCE,
+            }
+            print(f"[WARN] _fetch_chart_ohlcv({ticker}): {status['error_detail']}",
+                  file=sys.stderr)
+            return None, empty, status
         quotes = chart.get("indicators", {}).get("quote", [{}])[0]
         adj_list = chart.get("indicators", {}).get("adjclose", [])
         adjclose = adj_list[0].get("adjclose", []) if adj_list else []
@@ -486,6 +530,9 @@ def _fetch_chart_ohlcv(ticker, range_param="6mo", interval="1d"):
         # compute_ticker_price_structure() can prove/refute a since-
         # inception high against the true firstTradeDate.
         ohlcv["first_trade_session"] = _et_date_iso(meta.get("firstTradeDate"))
+        # Split-detection Task 1: list, or None when the events block is
+        # unreadable (unknown history, never "no splits").
+        ohlcv["splits"] = _parse_split_events(chart.get("events", {}))
         rmp = meta.get("regularMarketPrice")
         rmt = meta.get("regularMarketTime")
         # Round-21 F1: a non-positive/non-finite meta quote is not a price —
@@ -918,12 +965,15 @@ def fetch_macro_snapshot(tickers=None, rates_fallback=None, reports_dir="reports
     # Computed once here: the regime block, the benchmark 3m returns, and the
     # per-ticker run-day indicators must all exclude the live partial bar.
     anchor = last_closed_trading_day().isoformat()
+    # Broad-index MARKET CALENDAR, built before anything reads a window: every
+    # rolling window and session return below indexes it (plan 2026-11-12).
+    _market_sessions = _market_calendar(raw, anchor)
 
     # Benchmark 3m returns for relative-strength facts (computed ONCE; spec
     # 2026-05-31-relative-strength-fact). SPY/QQQ closes were fetched @1y above.
     bench_returns = {
-        "SPY": _bench_3m(raw, "SPY", anchor),
-        "QQQ": _bench_3m(raw, "QQQ", anchor),
+        "SPY": _bench_3m(raw, "SPY", anchor, _market_sessions),
+        "QQQ": _bench_3m(raw, "QQQ", anchor, _market_sessions),
     }
 
     # ------------------------------------------------------------------
@@ -1000,19 +1050,19 @@ def fetch_macro_snapshot(tickers=None, rates_fallback=None, reports_dir="reports
     for idx in MARKET_INDICES:
         triple = raw.get(("index", idx))
         ohlcv_i = triple[1] if triple and isinstance(triple[1], dict) else {}
-        close_at, closes_thru = _anchored_series(ohlcv_i, anchor)
-        # ma200 + distance off the 52w high: the strategy regime layer's
-        # primary gauges (index vs MA200; drawdown depth as trend-structure
-        # proxy). Anchored series only — the live `market` block mixes a
-        # pre-market quote with prior-close MAs (the clock hazard this
-        # block exists to prevent).
-        # Price-structure Task 5: the index fetch is now 2y (was 1y) so the
-        # broad-index MARKET CALENDAR consensus below can cover ~2y hold
-        # episodes. high_52w must stay a TRUE 52-week (252-session) high —
-        # re-slice to the trailing 252 closes so the extra year of history
-        # doesn't silently turn this into a 2-year high.
-        closes_thru = closes_thru[-252:]
-        high_52w = round(max(closes_thru), 2) if closes_thru else None
+        # Indexed by session DATE over the consensus calendar (loop-20261111
+        # ISS-101): an unusable or missing bar inside a window makes that
+        # gauge None. Dropping it instead slid the window one session further
+        # back — MA50 100.2 -> 99.8 flipped the regime mixed -> risk_on with
+        # every status PASSED. ma200 + distance off the 52-week (252-session)
+        # high are the regime layer's primary gauges; the 2y index fetch
+        # covers the 252-session window.
+        bs = _closes_by_session(ohlcv_i, anchor, adjusted=False)
+        close_at = bs.get(anchor)
+        _w52 = _window_sessions(_market_sessions, anchor, 252)
+        high_52w = (round(max(bs[d] for d in _w52), 2)
+                    if _w52 is not None and all(d in bs for d in _w52)
+                    else None)
         off_52w_high_pct = (
             round((close_at - high_52w) / high_52w * 100, 2)
             if close_at is not None and high_52w
@@ -1020,16 +1070,18 @@ def fetch_macro_snapshot(tickers=None, rates_fallback=None, reports_dir="reports
         )
         regime_indices[idx] = {
             "close": close_at,
-            "ma50": _sma_rounded(closes_thru, 50),
-            "ma200": _sma_rounded(closes_thru, 200),
+            "ma50": _exact_sma(bs, _market_sessions, anchor, 50),
+            "ma200": _exact_sma(bs, _market_sessions, anchor, 200),
             "high_52w": high_52w,
             "off_52w_high_pct": off_52w_high_pct,
         }
-    vix_close_at, vix_thru = _anchored_series(vix_ohlcv, anchor)
+    _vix_bs = _closes_by_session(vix_ohlcv, anchor, adjusted=False)
+    vix_close_at = _vix_bs.get(anchor)
     regime_inputs = {
         "anchor_session": anchor,
         "indices": regime_indices,
-        "vix": {"close": vix_close_at, "ma20": _sma_rounded(vix_thru, 20)},
+        "vix": {"close": vix_close_at,
+                "ma20": _exact_sma(_vix_bs, _market_sessions, anchor, 20)},
     }
 
     # ------------------------------------------------------------------
@@ -1148,42 +1200,18 @@ def fetch_macro_snapshot(tickers=None, rates_fallback=None, reports_dir="reports
         rates["spread_10y_5y"] = round(y10 - y5, 3)
 
     # ------------------------------------------------------------------
-    # Broad-index MARKET CALENDAR (price-structure Task 5)
-    # ------------------------------------------------------------------
-    # Consensus of the 3 broad indices (>=2-of-3 vote) — a single-index
-    # source would let one vendor gap delete a real session (and a below-
-    # level close on that session would vanish, fabricating a false
-    # "active" hold that authorizes an entry).
-    _sets = []
-    for _idx in ("SPY", "QQQ", "^DJI"):
-        _tr = raw.get(("index", _idx))
-        _oh = _tr[1] if _tr and isinstance(_tr[1], dict) else {}
-        _ds = {d for d in (_et_date_iso(ts) for ts in
-                           (_anchored_ohlcv(_oh, anchor).get("timestamp") or []))
-               if d is not None}
-        if _ds:
-            _sets.append(_ds)
-    if len(_sets) == 3:
-        # CONSENSUS calendar: a session is real when >=2 of 3 series carry it —
-        # one vendor gap cannot delete a real session, one glitch cannot
-        # invent one.
-        _market_sessions = sorted(d for d in set.union(*_sets)
-                                  if sum(d in s for s in _sets) >= 2)
-    else:
-        # Fewer than 3 sources: completeness is UNPROVEN. A 2-source "vote"
-        # is an intersection — one vendor gap deletes a real session, the
-        # ticker's genuine bar there gets dropped as off-calendar, and a
-        # below-level close can vanish, fabricating a false `active` hold
-        # that authorizes an entry. Money-path rule: no proven calendar ->
-        # every structure fact unknown, entries blocked by data-integrity.
-        _market_sessions = []
-
-    # ------------------------------------------------------------------
     # Ticker prices + run-day technical indicators + closing-basis
     # price structure (price-structure Task 5)
     # ------------------------------------------------------------------
     ticker_prices = {}
     ticker_price_statuses = {}
+    # Split-detection Task 1: every portfolio ticker gets an entry, keyed by
+    # the portfolio ticker (not the vendor alias). None = unknown history.
+    ticker_splits = {}
+    for t in tickers:
+        _triple = raw.get(("ticker", t))
+        _oh = _triple[1] if isinstance(_triple, tuple) and len(_triple) == 3 else None
+        ticker_splits[t] = _oh.get("splits") if isinstance(_oh, dict) else None
     ticker_indicators = {}
     ticker_price_structure = {}
     # Why each null indicator block is null. Computed on the SAME anchored
@@ -1300,7 +1328,13 @@ def fetch_macro_snapshot(tickers=None, rates_fallback=None, reports_dir="reports
                       if isinstance(v, list) else v)
                   for k, v in anchored.items()}
         ticker_indicators[t] = _compute_ticker_indicators(
-            sliced, price, bench_returns=bench_returns)
+            sliced, price, bench_returns=bench_returns,
+            # The ticker leg reads the same two session dates as the
+            # benchmark, over the whole anchored series (not the 126-bar
+            # slice, and not by position).
+            ticker_3m_return=_session_return(
+                _closes_by_session(anchored, anchor, adjusted=True),
+                _market_sessions, anchor, 63))
         # `sliced`, not `anchored`: the status must describe the series the
         # block was actually built from. INDICATOR_SLICE_SESSIONS (126) is
         # above the 74-bar minimum, so the window never manufactures a
@@ -1388,6 +1422,8 @@ def fetch_macro_snapshot(tickers=None, rates_fallback=None, reports_dir="reports
         "regime_inputs": regime_inputs,
         "rates": rates,
         "ticker_prices": ticker_prices,
+        "ticker_splits": ticker_splits,
+        "ticker_splits_window": "2y",
         "ticker_indicators": ticker_indicators,
         "ticker_indicator_status": ticker_indicator_statuses,
         "ticker_price_structure": ticker_price_structure,

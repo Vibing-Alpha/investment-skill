@@ -40,14 +40,17 @@ def _sha256_file(path: Path) -> Optional[str]:
 
 
 def _read_json(path: Path):
-    """`(doc, None)` or `(None, reason)`. Never exits — a bad file for ONE
-    ticker must not take the whole portfolio down."""
+    """`(doc, raw_bytes, None)` or `(None, None, reason)`. Never exits — a
+    bad file for ONE ticker must not take the whole portfolio down. The
+    bytes are returned so a caller hashes exactly what it parsed (one read;
+    loop-20261111 ISS-019)."""
     try:
-        return json.loads(path.read_bytes().decode("utf-8")), None
+        data = path.read_bytes()
+        return json.loads(data.decode("utf-8")), data, None
     except FileNotFoundError:
-        return None, "artifact_absent"
+        return None, None, "artifact_absent"
     except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-        return None, "artifact_unloadable"
+        return None, None, "artifact_unloadable"
 
 
 def _portfolio_tickers(state: Mapping[str, Any]) -> list[str]:
@@ -117,16 +120,38 @@ def _unavailable(ticker: str, identity_sha: str, reason: str,
 
 
 def _etf_row(ticker: str, identity, *, reports_root: Path) -> dict:
-    from scripts.delta.constants import SKILL_ETF
-    from scripts.delta.resolver import find_latest_prior
-    from scripts.delta.run_meta import RunMeta
-    from scripts.schemas.etf_thesis import validate_etf_thesis
+    """One ETF's manifest row, behind a per-ETF isolation boundary.
 
+    Whatever this one fund's artifacts make the loading code raise, the result
+    is THIS row `unloadable` — its buy refused, every other row and every sell
+    untouched (loop-20261111 ISS-069 / ISS-078, pattern P3). The boundary is
+    the whole row, not one call inside it: a narrower one let
+    validate_etf_thesis's TypeError abort the entire manifest. MemoryError and
+    non-Exception signals still propagate; the traceback goes to stderr so a
+    programming error caught here is visible, not silent.
+    """
     registry_path = reports_root / ticker / "instrument_type.json"
     identity_sha = _sha256_file(registry_path)
     if identity_sha is None:
         return _unavailable(ticker, "0" * 64, "artifact_absent",
                             bundle_status="absent")
+    try:
+        return _etf_row_unguarded(ticker, identity_sha, reports_root=reports_root)
+    except MemoryError:
+        raise
+    except Exception:  # fail-open-ok: fail-CLOSED per row (this ETF unloadable)
+        import traceback
+        print(f"[etf.manifest] {ticker}: bundle could not be loaded — row "
+              f"marked unloadable:\n{traceback.format_exc()}", file=sys.stderr)
+        return _unavailable(ticker, identity_sha, "artifact_unloadable",
+                            bundle_status="unloadable")
+
+
+def _etf_row_unguarded(ticker: str, identity_sha: str, *, reports_root: Path) -> dict:
+    from scripts.delta.constants import SKILL_ETF
+    from scripts.delta.resolver import find_latest_prior
+    from scripts.delta.run_meta import RunMeta
+    from scripts.schemas.etf_thesis import validate_etf_thesis
 
     # include_today=True: a fund analysed THIS session must appear as a
     # thesis row. The resolver's default excludes today to stop a run being
@@ -144,12 +169,11 @@ def _etf_row(ticker: str, identity, *, reports_root: Path) -> dict:
                             bundle_status="absent")
 
     thesis_path = Path(run_dir) / "etf_thesis.json"
-    thesis_doc, err = _read_json(thesis_path)
+    thesis_doc, thesis_bytes, err = _read_json(thesis_path)
     if err is not None:
         return _unavailable(ticker, identity_sha, err,
                             bundle_status="absent" if err == "artifact_absent"
                             else "unloadable")
-    thesis_bytes = thesis_path.read_bytes()
     thesis_sha = hashlib.sha256(thesis_bytes).hexdigest()
 
     # The run_meta says which bytes this run produced. A mismatch means the
@@ -168,8 +192,8 @@ def _etf_row(ticker: str, identity, *, reports_root: Path) -> dict:
                             bundle_status="unloadable")
 
     profile_path = Path(run_dir) / "data" / "etf_profile.json"
-    profile_doc, err = _read_json(profile_path)
-    if err is not None or _sha256_file(profile_path) != thesis.profile_sha256:
+    profile_doc, profile_bytes, err = _read_json(profile_path)
+    if err is not None or hashlib.sha256(profile_bytes).hexdigest() != thesis.profile_sha256:
         return _unavailable(ticker, identity_sha, "artifact_unloadable",
                             bundle_status="unloadable")
 
@@ -178,6 +202,17 @@ def _etf_row(ticker: str, identity, *, reports_root: Path) -> dict:
         if _sha256_file(market_path) != thesis.market_snapshot_sha256:
             return _unavailable(ticker, identity_sha, "artifact_unloadable",
                                 bundle_status="unloadable")
+
+    # The hashes above prove the files are the ones the run wrote, not that
+    # the bundle still holds together: the ticker, the profile's eligibility
+    # and the readiness recomputed from the bound snapshot are checked by
+    # load_etf_bundle, the one implementation (loop-20261111 ISS-065 — a
+    # thesis stamped `ready` under an older rule set stayed loaded/ready).
+    # Any failure here is caught by _etf_row's per-ETF boundary.
+    from scripts.schemas.etf_thesis import load_etf_bundle
+    load_etf_bundle(thesis_path, profile_path,
+                    market_path if thesis.market_snapshot_sha256 else None,
+                    expected_ticker=ticker)
 
     row: dict[str, Any] = {
         "ticker": ticker, "instrument_type": "etf", "bundle_status": "loaded",

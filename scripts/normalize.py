@@ -543,11 +543,17 @@ def _filter_quarterly_stmts(statements: List[Dict]) -> List[Dict]:
 
     Returns the filtered, sorted, deduplicated list.
     """
+    from scripts.schemas.quarter_window import row_matches_period
     filtered = sorted(
         [s for s in statements
          if isinstance(s, dict)
-         and str(s.get("period", "")).lower().strip() in _QUARTERLY_PERIODS],  # fail-open-ok: blank period IS kept (treated as quarterly — sources often omit it); annual contamination is blocked downstream by _year_quarter parse + consecutiveness gate (TTM) and the _year_quarter gate on Check 1's latest row
-        key=lambda s: s.get("report_period", ""),
+         and (str(s.get("period", "")).lower().strip() in _QUARTERLY_PERIODS  # fail-open-ok: blank period IS kept (treated as quarterly — sources often omit it); annual contamination is blocked downstream by _year_quarter parse + consecutiveness gate (TTM) and the _year_quarter gate on Check 1's latest row
+              # The project's shared predicate also accepts "quarter" and a
+              # null period with a YYYY-Qn fiscal_period (codex R 2026-11-12).
+              or row_matches_period(s, "quarterly"))],
+        # str(): one None report_period among dated rows raised TypeError
+        # here and crashed every caller (codex R 2026-11-12).
+        key=lambda s: str(s.get("report_period") or ""),
         reverse=True,
     )
 
@@ -971,7 +977,8 @@ def validate_eps_consistency(
                 result["checks"]["snapshot_eps_vs_statement_ttm"]["status"] = "WARNING"
                 result["checks"]["snapshot_eps_vs_statement_ttm"]["message"] = (
                     _msg + f" > {EPS_TTM_DEVIATION_THRESHOLD * 100}% — snapshot EPS "
-                    f"inconsistent with the statement-derived TTM"
+                    f"inconsistent with the statement-derived TTM; a split- or "
+                    f"ADR-ratio-sized gap: verify the share counts"
                 )
                 result["warnings"].append(
                     f"Snapshot EPS deviates {deviation * 100:.1f}% from the "
@@ -1084,7 +1091,8 @@ def validate_eps_consistency(
                 result["checks"]["pe_eps_vs_price"]["message"] = (
                     f"P/E*EPS=${calculated_price:.2f} vs Price=${current_price:.2f} "
                     f"(deviation: {deviation * 100:.2f}% > "
-                    f"{EPS_PE_PRICE_DEVIATION_THRESHOLD * 100}%)"
+                    f"{EPS_PE_PRICE_DEVIATION_THRESHOLD * 100}%; a split- or "
+                    f"ADR-ratio-sized gap: verify the share counts)"
                 )
                 result["warnings"].append(
                     f"P/E*EPS price deviation "

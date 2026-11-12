@@ -1059,6 +1059,11 @@ def append_event(path, event: dict) -> None:
     existing line is parsed, and none is rewritten.
     """
     path = Path(path)
+    # The size is taken BEFORE the read (loop-20261111 ISS-046): taken after,
+    # an append landing between the two moved the file AND the recorded
+    # size, so the check below passed against events the fold never saw.
+    # Taken first, such an append makes the sizes differ and we refuse.
+    fold_size = path.stat().st_size if path.exists() else None
     prior_events = _read_events(path)
     # The exact file the fold below is validated against. Two `tag` calls
     # racing on one journal each read this same prior state, each validate
@@ -1090,7 +1095,6 @@ def append_event(path, event: dict) -> None:
     # event was validated against a file that no longer exists. The
     # residual window is between that check and the write itself, which is
     # a few instructions rather than a whole validation.
-    fold_size = path.stat().st_size if path.exists() else None
 
     try:
         validate_event(event)

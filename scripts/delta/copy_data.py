@@ -12,7 +12,7 @@ import shutil
 from pathlib import Path
 from typing import Iterable, List
 
-from scripts.cli_utils import write_output
+from scripts.cli_utils import copy_file_atomic, write_output
 
 
 def copy_data_categories(
@@ -46,7 +46,10 @@ def copy_data_categories(
                 file=sys.stderr,
             )
             return
-        shutil.copy2(src_file, dst_file)
+        # Atomic: an interrupted copy leaves nothing at dst_file, so the
+        # skip-if-exists above can never adopt a half-written file on retry
+        # (loop-20261111 ISS-022).
+        copy_file_atomic(src_file, dst_file)
         written.append(dst_file)
 
     for cat in categories:

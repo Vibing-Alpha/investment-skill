@@ -1157,6 +1157,14 @@ def _decompress_deflate_capped(
         if bytes_read > cap:
             raise ResponseTooLargeError(url, cap, bytes_read)
         chunks.append(tail)
+    # flush() returns whatever was buffered even when the stream stopped
+    # short of its end marker; the gzip path raises in that case, so must
+    # this one — a partial filing is not a filing (loop-20261111 ISS-048).
+    # zlib.error, not ValueError: the caller retries a zlib.error as raw
+    # deflate, and a raw stream can open with a valid zlib header that
+    # decodes without error but never reaches EOF (ISS-055).
+    if not decoder.eof:
+        raise _zlib.error("deflate stream ended before its end-of-stream marker")
     return b"".join(chunks)
 
 
@@ -1174,9 +1182,18 @@ def _read_with_cap(stream, cap: int, url: str) -> bytes:
         if bytes_read > cap:
             raise ResponseTooLargeError(url, cap, bytes_read)
         chunks.append(chunk)
+    # http.client's read(amt) returns b"" when the peer closes early and does
+    # NOT raise IncompleteRead; its `length` still counts the bytes that
+    # never arrived. A short body is a transport failure — ConnectionError
+    # is an OSError, so http_get retries it (loop-20261111 ISS-047).
+    missing = getattr(stream, "length", None)
+    if isinstance(missing, int) and not isinstance(missing, bool) and missing > 0:
+        raise ConnectionError(
+            f"response from {url} ended {missing} bytes short of its Content-Length")
     return b"".join(chunks)
 
 
+import http.client
 import random
 import time as _time
 
@@ -1221,7 +1238,8 @@ def _check_ssrf(url: str, policy: HttpPolicy) -> tuple[str, tuple[tuple[int, str
     # return_value=False)`) won't write — fallback below covers them.
     resolved: list[tuple[int, str]] = []
     if is_private_host(host, _out_ips=resolved):
-        raise SsrfBlockedError(f"Blocked private/internal host: {host}")
+        raise SsrfBlockedError(
+            f"Blocked private/internal host: {host}{_fake_ip_hint(host)}")
     if not host:
         raise SsrfBlockedError("Blocked: empty hostname")
     # If is_private_host populated `resolved`, we have a pre-validated
@@ -1486,6 +1504,11 @@ def http_get(
         except TimeoutError as e:
             last_failure = ("transport", e)
         except OSError as e:
+            last_failure = ("transport", e)
+        except http.client.HTTPException as e:
+            # A chunked body cut off early raises IncompleteRead — an
+            # HTTPException, not an OSError — so it escaped the retry and
+            # surfaced as an internal error (loop-20261111 ISS-099).
             last_failure = ("transport", e)
 
         # Retry branch — decide sleep duration
@@ -1814,6 +1837,41 @@ def safe_urlopen(url: str, *, timeout: int = 60, headers: Optional[dict] = None)
     return _LegacyResponseShim(resp)
 
 
+# RFC 2544 benchmarking range. A TUN-mode proxy with fake-IP DNS answers
+# EVERY lookup from it, so the public-IP gate refused every fetch and the
+# refusal named only the host (feedback 2026-11-11 #17). It stays blocked by
+# default — it is not globally routable — and `STOCK_V7_ALLOW_FAKE_IP=1`
+# releases this one range and nothing else. Scheme and host-suffix allowlists
+# still bind the URL; what the opt-in accepts is that the local tunnel, like
+# an ambient proxy, is trusted to reach the host the URL names.
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _addr_blocked(addr) -> bool:
+    if addr.is_multicast:
+        return True
+    if addr.is_global:
+        return False
+    return not (addr.version == 4 and addr in _FAKE_IP_NET
+                and os.environ.get("STOCK_V7_ALLOW_FAKE_IP") == "1")
+
+
+def _fake_ip_hint(hostname: str) -> str:
+    """Suffix for the SSRF refusal when the host resolved into the fake-IP
+    range — the one private-range block whose cause is the operator's own
+    network rather than the URL."""
+    try:
+        ips = sorted({i[4][0] for i in socket.getaddrinfo(hostname, None, 0, socket.SOCK_STREAM)})
+    except OSError:
+        return ""
+    fake = [ip for ip in ips if ipaddress.ip_address(ip) in _FAKE_IP_NET]
+    if not fake:
+        return ""
+    return (f" — it resolved to {', '.join(fake)}, inside 198.18.0.0/15: this network is "
+            "probably a TUN / fake-IP DNS proxy. If so, set STOCK_V7_ALLOW_FAKE_IP=1 to "
+            "release that one range")
+
+
 def is_private_host(hostname: str, _out_ips: Optional[list] = None) -> bool:
     """Return True if hostname resolves to a private/reserved IP range.
 
@@ -1847,7 +1905,7 @@ def is_private_host(hostname: str, _out_ips: Optional[list] = None) -> bool:
         # (since multicast packets traverse the internet). Multicast
         # remains an SSRF target (loopback multicast / mDNS / link-
         # local multicast) so we add explicit `is_multicast` reject.
-        if not addr.is_global or addr.is_multicast:
+        if _addr_blocked(addr):
             return True
         # ISS-220 4.1 (Loop32 cycle 2): write back to caller's IP collector
         # for DNS-rebinding pin (literal-IP shortcut).
@@ -1871,7 +1929,7 @@ def is_private_host(hostname: str, _out_ips: Optional[list] = None) -> bool:
             addr = ipaddress.ip_address(ip_str)
             # ISS-220 4.16 (Loop34 cycle 1): same combined check as
             # literal-IP path — not is_global OR is_multicast.
-            if not addr.is_global or addr.is_multicast:
+            if _addr_blocked(addr):
                 has_private = True
                 # do NOT add non-global / multicast IPs to the pin set
                 continue

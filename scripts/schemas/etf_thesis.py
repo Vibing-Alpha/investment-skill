@@ -79,8 +79,14 @@ def _err(field: str, message: str) -> SchemaError:
 
 
 def _finite(value) -> bool:
-    return (isinstance(value, (int, float)) and not isinstance(value, bool)
-            and math.isfinite(value))
+    """A JSON integer past the float range (`1e400` written out) is an int, and
+    `math.isfinite` raises OverflowError on it instead of answering False."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _member(raw: Mapping, key: str, allowed: frozenset[str]) -> str:
@@ -181,6 +187,15 @@ def _validate_forward_condition(cond, field: str) -> dict:
     if "threshold" not in cond:
         raise _err(f"{field}.threshold",
                    "required — a condition with no trigger level cannot fire")
+    # Presence alone let an object / list / bool / NaN through. An ordering
+    # operator needs a finite number; `eq` may also name a category (a
+    # non-empty string such as a crossover label).
+    th = cond["threshold"]
+    numeric = _finite(th)
+    category = operator == "eq" and isinstance(th, str) and bool(th.strip())
+    if not (numeric or category):
+        raise _err(f"{field}.threshold",
+                   f"{th!r} is not a usable trigger level for {operator!r}")
     return cond
 
 
@@ -480,7 +495,11 @@ def load_etf_bundle(thesis_path, profile_path, market_path, *,
                            f"is bound to this thesis")
             # The WATCHED value need not exist yet — the condition describes a
             # future observation. What must resolve is the path's container,
-            # so a typo cannot produce a condition that can never fire.
+            # so a typo in a PARENT segment cannot produce a condition that can
+            # never fire. A typo in the LEAF still can (a misspelled key under
+            # a real container passes) — accepted by design so a key the
+            # producer has not emitted yet stays writable; recorded as
+            # loop-20261111 ISS-097 (deferred).
             parent = cond["watch_field_path"].rsplit(".", 1)[0]
             if parent != cond["watch_field_path"]:
                 if _resolve(doc, parent) is _ABSENT:

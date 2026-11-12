@@ -21,7 +21,8 @@ def _norm(text: str) -> str:
 
 
 def evidence_id(kind: str, ticker: str, payload: str) -> str:
-    """Stable evidence id `kind:ticker:hash8`. Kinds: condition|news|catalyst|staleness.
+    """Stable evidence id `kind:ticker:hash8`. Kinds: condition|news|catalyst|staleness|
+    identity_unavailable|corporate_action.
     Every kind hashes a normalized payload; for staleness the payload is the classification
     STATE, so a state change (e.g. fresh -> stale_bq) yields a new id and the newly-stale
     ticker resurfaces as `new` instead of collapsing to a constant `seen` id."""
@@ -248,8 +249,15 @@ def catalyst_evidence(ticker, calendar, today):
     """Return ([evidence dict], [warnings]). Due = date<=today+1; near = today+2..+7."""
     ev, warns = [], []
     for c in calendar or []:
-        date_s = (c or {}).get("date")
-        event = (c or {}).get("event") or ""
+        # A row that is not an object, or whose event is not text, is
+        # reported and skipped like an undated one (loop-20261111 ISS-058).
+        if not isinstance(c, dict):
+            warns.append(f"{ticker}: skipped malformed catalyst row {c!r}")
+            continue
+        date_s = c.get("date")
+        event = c.get("event") or ""
+        if not isinstance(event, str):
+            event = ""
         if not date_s or not event:
             warns.append(f"{ticker}: skipped undated/eventless catalyst {c!r}")
             continue
@@ -265,8 +273,8 @@ def catalyst_evidence(ticker, calendar, today):
         if delta < 0 or delta > 7:
             continue
         window = "due" if delta <= 1 else "near"
-        prec = (c or {}).get("date_precision")
-        prec = prec if prec in _KNOWN_PRECISION else "unknown"
+        prec = c.get("date_precision")
+        prec = prec if isinstance(prec, str) and prec in _KNOWN_PRECISION else "unknown"
         payload = f"{_norm(event)}|{date_s}|{prec}"
         ev.append({
             "evidence_id": evidence_id("catalyst", ticker, payload),
@@ -408,10 +416,19 @@ def _load_etf_conditions(ticker, reports_root=None):
         doc = json.loads((d / "etf_thesis.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return [], None
-    conditions = doc.get("invalidation_conditions")
+    # Parseable is not well-formed: a non-object root crashed the whole run
+    # (loop-20261111 ISS-057). It reads as unreadable, like the except above.
+    if not isinstance(doc, dict):
+        return [], None
+    # The container must be a list BEFORE the fallback decides: a corrupt top
+    # level used to suppress a held position's valid inherited conditions
+    # (loop-20261111 ISS-058 / ISS-070). Members are filtered by consumers.
+    def _list(v):
+        return v if isinstance(v, list) else []
+    conditions = _list(doc.get("invalidation_conditions"))
     if not conditions:
-        conditions = (doc.get("held_exit_context") or {}).get(
-            "invalidation_conditions") or []
+        held = doc.get("held_exit_context")
+        conditions = _list(held.get("invalidation_conditions")) if isinstance(held, dict) else []
     age = None
     as_of = doc.get("as_of")
     if isinstance(as_of, str):
@@ -763,8 +780,22 @@ def _load_thesis_conditions(ticker, reports_root=None):
         th = json.loads((d / "investment_thesis.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return [], []
-    cond = (th.get("conditions") or {})
-    return (cond.get("thesis_invalid_if") or [], cond.get("entry_attractive_if") or [])
+    if not isinstance(th, dict):          # loop-20261111 ISS-057
+        return [], []
+    cond = th.get("conditions")
+    if not isinstance(cond, dict):
+        cond = {}
+    # Each field is projected on its own, keeping only string members: a
+    # corrupt field drops itself, never its sibling's exit conditions, and a
+    # bare string is not a list (loop-20261111 ISS-058).
+    return (_string_members(cond.get("thesis_invalid_if")),
+            _string_members(cond.get("entry_attractive_if")))
+
+
+def _string_members(value) -> list:
+    if not isinstance(value, list):
+        return []
+    return [v for v in value if isinstance(v, str) and v.strip()]
 
 
 def _load_catalyst_calendar(ticker, reports_root=None):
@@ -778,7 +809,10 @@ def _load_catalyst_calendar(ticker, reports_root=None):
         ev = json.loads((d / "events.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return []
-    return ev.get("catalyst_calendar") or []
+    if not isinstance(ev, dict):          # loop-20261111 ISS-057
+        return []
+    calendar = ev.get("catalyst_calendar")
+    return calendar if isinstance(calendar, list) else []   # ISS-058
 
 
 def _output_language(strategy_path="strategy.yaml"):
@@ -858,13 +892,93 @@ def price_provenance(snapshot) -> dict:
                                  for sym in sorted(dropped)]}
 
 
-def build_probe(universe, cash, monitor_root, current_dirname, run_date, reports_root=None, output_language="zh-CN", vendor_aliases=None, identity_map=None):
+def split_evidence(state_doc, snap, universe_tickers, reports_root, today):
+    """The split verdict as monitor evidence (split-detection plan, Task 5).
+
+    Returns ``(rows_by_ticker, null_position, drop_conditions, warnings)``.
+    The verdict is ``corporate_actions.check_splits`` — not re-derived here.
+    An unreconciled or unknown position must not hand the router its raw
+    share count and basis: the router multiplies them by the post-split
+    price itself. A pre-split or unknown thesis must not hand it the levels.
+    """
+    from scripts.corporate_actions import check_splits
+    try:
+        v = check_splits(state_doc, snap, reports_root=Path(reports_root or "reports"),
+                         today=today)
+    except ValueError:
+        # No split map at all: every ticker's history is unknown (never "no
+        # splits"). Same verdict as an empty map.
+        v = check_splits(state_doc, {"ticker_splits": {}},
+                         reports_root=Path(reports_root or "reports"), today=today)
+    uni = set(universe_tickers)
+    rows, null_pos, drop_cond, warns = {}, set(), set(), []
+
+    def _add(t, finding, text, meta):
+        payload = f"{finding}|{meta.get('split_date')}|{meta.get('reason')}"
+        rows.setdefault(t, []).append({
+            "evidence_id": evidence_id("corporate_action", t, payload),
+            "kind": "corporate_action", "text": text,
+            "meta": {"finding": finding, **meta}})
+
+    for t in v.unknown:
+        if t not in uni:
+            continue
+        null_pos.add(t)
+        drop_cond.add(t)
+        _add(t, "unknown_history",
+             f"{t}: split history is unknown this run (the chart failed or its "
+             f"split rows were unreadable) — re-run the monitor. Until then the "
+             f"share count, the cost basis and the stored thesis levels cannot "
+             f"be checked against a split, and editing portfolio-state.yaml "
+             f"does not change that.",
+             {"split_date": None, "reason": "unknown_history"})
+    for u in v.unreconciled:
+        t = u["ticker"]
+        if t not in uni or u["failed"] == "unknown_history":
+            continue
+        null_pos.add(t)
+        _add(t, "unreconciled", u["message"],
+             {"split_date": u["split_date"], "reason": u["failed"]})
+    for ps in v.pre_split_thesis:
+        t = ps["ticker"]
+        if t not in uni or ps["reason"] == "unknown_history":
+            continue
+        drop_cond.add(t)
+        _add(t, "pre_split_thesis", ps["message"],
+             {"split_date": ps["split_date"], "reason": ps["reason"]})
+    from scripts.cli_utils import normalize_ticker
+    order_tickers = set()
+    for o in state_doc.get("open_orders") or []:
+        if isinstance(o, dict) and isinstance(o.get("ticker"), str):
+            try:
+                order_tickers.add(normalize_ticker(o["ticker"]))
+            except ValueError:
+                order_tickers.add(o["ticker"])
+    order_only = sorted(order_tickers - uni)
+    for t in order_only:
+        warns.append(
+            f"{t}: a working order on a ticker in neither holdings nor watchlist — "
+            f"/monitor fetches no chart for it, so its split status is unchecked "
+            f"here; /portfolio checks and gates it.")
+    return rows, null_pos, drop_cond, warns
+
+
+def build_probe(universe, cash, monitor_root, current_dirname, run_date, reports_root=None, output_language="zh-CN", vendor_aliases=None, identity_map=None, state_doc=None):
     tickers = [u["ticker"] for u in universe]
     snap = _macro_snapshot(tickers, vendor_aliases=vendor_aliases) if tickers else {"ticker_prices": {}, "ticker_indicators": {}, "chart_statuses": {"ticker_prices": {}}}
     today = datetime.datetime.strptime(run_date, "%Y-%m-%d").date()
     per_ticker, warnings, unanchored = [], [], []
+    # Split detection: only when the caller hands over the parsed state (the
+    # sole production caller, _cmd_probe, always does).
+    split_rows, split_null, split_drop = {}, set(), set()
+    if state_doc is not None:
+        split_rows, split_null, split_drop, split_warns = split_evidence(
+            state_doc, snap, tickers, reports_root, today)
+        warnings.extend(split_warns)
     for u in universe:
         t = u["ticker"]
+        if t in split_null:
+            u = {**u, "shares": None, "cost_basis": None}
         facts = ticker_market_facts(t, snap, shares=u.get("shares"))
         if facts["price_status"] != "PASSED":
             warnings.append(f"{t}: price status {facts['price_status']}")
@@ -897,6 +1011,22 @@ def build_probe(universe, cash, monitor_root, current_dirname, run_date, reports
             inv, ent = _load_thesis_conditions(t, reports_root=reports_root)
             calendar = _load_catalyst_calendar(t, reports_root=reports_root)
             cond_ev = condition_evidence(t, inv, ent)
+            from scripts.delta.constants import SKILL_ETF
+            if state_doc is not None and find_latest_prior(
+                    t, SKILL_ETF, reports_root=reports_root,
+                    include_today=True) is not None:
+                # The split check vets only the ETF thesis when one exists,
+                # so these stock-thesis levels were never checked against a
+                # split (a legacy file can predate one outside the window):
+                # withheld rather than routed.
+                inv, ent, cond_ev = [], [], []
+                warnings.append(
+                    f"{t}: an ETF thesis exists but this run did not classify "
+                    f"the ticker as an ETF; its stock-thesis levels were never "
+                    f"checked against a split and are withheld — re-run the "
+                    f"monitor once the identity prepass succeeds.")
+        if t in split_drop:
+            inv, ent, cond_ev = [], [], []
         cat_ev, cat_w = catalyst_evidence(t, calendar, today=today)
         articles, news_fetch_warn = _fetch_articles(t)
         news_ev, news_w = news_evidence(t, articles)
@@ -904,7 +1034,7 @@ def build_probe(universe, cash, monitor_root, current_dirname, run_date, reports
         warnings.extend(news_w)
         if news_fetch_warn:
             warnings.append(news_fetch_warn)
-        evidence = (id_ev + cond_ev + news_ev + cat_ev
+        evidence = (id_ev + split_rows.get(t, []) + cond_ev + news_ev + cat_ev
                     + [staleness_evidence(t, stale)])
         per_ticker.append({
             "ticker": t, "source": u["source"],
@@ -1018,7 +1148,21 @@ def _cmd_probe(args):
     identity_map = {}
     try:
         raw_map = json.loads(Path(args.etf_identity).read_text(encoding="utf-8"))
-        identity_map = raw_map.get("rows") or {}
+        # Parseable is not well-formed: a non-object root, rows or row used
+        # to escape this except as AttributeError and end the whole run
+        # (loop-20261111 ISS-068). ValueError routes it to the warning below.
+        if not isinstance(raw_map, dict):
+            raise ValueError("identity map root is not an object")
+        rows = raw_map.get("rows")
+        rows = {} if rows is None else rows   # `or {}` would pass a falsy []
+        if not isinstance(rows, dict) or not all(
+                isinstance(r, dict)
+                # the members the evidence builder reads as text (ISS-071)
+                and all(isinstance(r.get(k), (str, type(None)))
+                        for k in ("instrument_type", "resolution_status"))
+                for r in rows.values()):
+            raise ValueError("identity map rows are not well-formed objects")
+        identity_map = rows
     except FileNotFoundError:
         print(f"FATAL: --etf-identity {args.etf_identity} does not exist; run "
               f"the identity prepass first", file=sys.stderr)
@@ -1037,7 +1181,8 @@ def _cmd_probe(args):
     out_dir = out.parent
     probe = build_probe(uni, cash, monitor_root=out_dir.parent, current_dirname=out_dir.name,
                         run_date=args.run_date, output_language=_output_language(),
-                        vendor_aliases=aliases, identity_map=identity_map)
+                        vendor_aliases=aliases, identity_map=identity_map,
+                        state_doc=_doc if _doc is not None else {})
     _atomic_write(out, json.dumps(probe, indent=2, ensure_ascii=False))   # probe = router's sole input; never torn
     return 0
 

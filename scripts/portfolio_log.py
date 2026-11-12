@@ -78,6 +78,28 @@ def _read_json(path: pathlib.Path) -> Any:
         return json.load(f)
 
 
+def _is_a_fund(ticker: str) -> bool:
+    """A ticker with an ETF thesis is a fund: a stock thesis left over from
+    before ETF support describes no company it holds, so its numbers and
+    paths are never logged for it (loop-20261111 ISS-066 — the same rule
+    /monitor applies when it withholds such levels)."""
+    from scripts.delta import resolver
+    from scripts.delta.constants import SKILL_ETF
+    from scripts.schemas.instrument_registry import load_instrument_registry
+    if resolver.find_latest_prior(ticker, SKILL_ETF, include_today=True) is not None:
+        return True
+    # Identity comes from the registry the prepass writes, not from whether an
+    # ETF thesis exists yet (ISS-072). A missing / unreadable registry keeps
+    # the stock reading: nothing then says the ticker is a fund, and treating
+    # it as one would strip real stock tickers (2 of 25 have no registry).
+    try:
+        reg = load_instrument_registry(
+            pathlib.Path(resolver.DEFAULT_REPORTS_ROOT) / ticker / "instrument_type.json")
+    except (OSError, ValueError):
+        return False
+    return reg.instrument_type == "etf"
+
+
 def _latest_thesis_refs(ticker: str) -> List[str]:
     """Return newest bq_analysis.json + investment_thesis.json paths.
 
@@ -87,6 +109,8 @@ def _latest_thesis_refs(ticker: str) -> List[str]:
     """
     from scripts.delta.resolver import find_latest_prior
     refs: List[str] = []
+    if _is_a_fund(ticker):
+        return refs
     for fname in ("investment_thesis.json", "bq_analysis.json"):
         skill = "score-business" if fname == "bq_analysis.json" else "investment-thesis"
         run_dir = find_latest_prior(ticker, skill, include_today=True)
@@ -110,6 +134,8 @@ def _extract_thesis_snapshot(
     silent `.get()` fallbacks.
     """
     from scripts.delta.resolver import find_latest_prior
+    if _is_a_fund(ticker):
+        return ("no_prior", None)
     thesis_dir = find_latest_prior(ticker, "investment-thesis", include_today=True)
     if not thesis_dir:
         return ("no_prior", None)
@@ -423,7 +449,15 @@ def _classify_regime(macro: Dict[str, Any]) -> tuple[str, str]:
 def _compute_portfolio_before(
     state: Dict[str, Any], prices: Dict[str, float]
 ) -> Dict[str, Any]:
-    cash = float(state.get("cash", 0))  # fail-open-ok: $0 cash is a legit state (fully invested)
+    # One rule with the validator (cli_utils.parse_portfolio_cash): an
+    # all-hold run skips Step 6, so this was the only reader of `cash: .nan`
+    # and wrote it into total_equity (loop-20261111 ISS-091).
+    from scripts.cli_utils import parse_portfolio_cash
+    try:
+        cash = parse_portfolio_cash(state.get("cash"))
+        invalid_cash = False
+    except ValueError:  # fail-open-ok: cmd_write refuses on invalid_cash
+        cash, invalid_cash = 0.0, True
     holdings_raw = state.get("holdings", {}) or {}
     rows: List[Dict[str, Any]] = []
     total_positions = 0.0
@@ -436,22 +470,16 @@ def _compute_portfolio_before(
     # Previously these silently became 0 shares → invisible to mv / weight
     # computation, indistinguishable from a sold-out position.
     missing_shares: List[str] = []
+    from scripts.validate import _get_shares
     for t, h in holdings_raw.items():
-        if isinstance(h, dict):
-            # Key-presence alone missed `shares: null` (key present, value
-            # None) — the same invisible-position hazard via a different
-            # spelling (whole-project review 2026-06-11 C2).
-            if h.get("shares") is None:
-                missing_shares.append(t)
-                shares = None
-            else:
-                shares = h["shares"]
-        elif h is None:
-            # bare `TICKER:` holding — no usable share count
+        # One rule with the validator (validate._get_shares): absent, null,
+        # bool, non-numeric, non-finite, <= 0 or absurdly large is NOT a
+        # share count. Only `None` used to be refused, and an all-hold run
+        # skips Step 6, so 0 / negative / true / inf reached the logged NAV
+        # (loop-20261111 ISS-086).
+        shares = _get_shares(h) if h is not None else None
+        if shares is None:
             missing_shares.append(t)
-            shares = None
-        else:
-            shares = h
         cb = h.get("cost_basis") if isinstance(h, dict) else None
         px = prices.get(t)
         # Round-21 F1: negative/NaN/Inf/bool prices are provider bugs, not
@@ -490,6 +518,17 @@ def _compute_portfolio_before(
         # PnL requires BOTH a current market_value and a cost_basis — any
         # missing piece → None. The original `(mv or 0) - cost` pattern
         # was the source of the fake -100% bug on missing-price holdings.
+        # A cost basis must be a finite positive number; a string or bool
+        # from the state crashed this arithmetic and aborted the log
+        # (loop-20261111 ISS-104). Unusable -> PnL unknown, not a crash.
+        try:
+            usable_cb = (not isinstance(cb, bool) and isinstance(cb, (int, float))
+                         and math.isfinite(cb) and cb > 0)
+        except OverflowError:     # an int past the float range (YAML allows it)
+            usable_cb = False
+        if not usable_cb:
+            cb = None
+            r["cost_basis"] = None    # the render formats it with :.2f
         if mv is not None and cb is not None and shares:
             cost_total = cb * shares
             r["pnl_pct"] = (
@@ -508,6 +547,7 @@ def _compute_portfolio_before(
         "watchlist": list(state.get("watchlist") or []),
         "missing_prices": missing_prices,
         "missing_shares": missing_shares,
+        "invalid_cash": invalid_cash,
     }
 
 
@@ -629,6 +669,68 @@ def _principle_tags(cited_strings: List[str]) -> List[str]:
     return out
 
 
+def _etf_seal_refusals(blob: Dict[str, Any], manifest_path: Optional[str],
+                       seal_path: Optional[str],
+                       validator_path: Optional[str] = None) -> List[str]:
+    """Step 8 half of the ETF seal (loop-20261111 ISS-004): re-verify, with
+    the SAME function Step 6 uses, every proposed ETF buy against the bytes
+    its manifest row was built from. Step 6 passing proves nothing about an
+    artifact replaced between Step 6 and the log. Buys only — a seal never
+    withholds a sell. No manifest and no seal passed = a caller outside the
+    /portfolio Step 8 recipe; nothing to check."""
+    if not manifest_path and not seal_path:
+        return []
+    buys = [o for o in (blob.get("orders_proposed") or [])
+            if isinstance(o, dict) and o.get("action") == "buy"]
+    if not buys:
+        return []
+    from scripts.schemas.decision_seal import (load_decision_seal,
+                                              variant_for_row,
+                                              verify_seal_against_row)
+    from scripts.schemas.etf_manifest import load_etf_manifest_with_sha256
+    try:
+        manifest, manifest_sha = load_etf_manifest_with_sha256(manifest_path)
+    except (OSError, TypeError, ValueError) as exc:
+        return [f"--etf-manifest {manifest_path} unusable ({exc}); every "
+                f"ETF buy is unverifiable"]
+    # The manifest Step 6 validated against must be the one on disk now:
+    # a row deleted, or replaced by a stock row, after Step 6 would otherwise
+    # skip the seal check below (loop-20261111 ISS-011). An unreadable
+    # validator file is left to the stress-artifact gates further down.
+    if validator_path:
+        try:
+            vdoc = json.loads(pathlib.Path(validator_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):  # fail-open-ok: the later stress-artifact gates refuse an unreadable file
+            vdoc = None
+        if isinstance(vdoc, dict):
+            bound = vdoc.get("etf_manifest_sha256")
+            if bound != manifest_sha:
+                return [f"the ETF manifest changed since Step 6 validated "
+                        f"(validated {str(bound)[:12]}…, current "
+                        f"{manifest_sha[:12]}…) — re-run Step 6 against it"]
+    try:
+        seal = load_decision_seal(seal_path) if seal_path else None
+    except (OSError, ValueError):  # fail-open-ok: None -> every ETF buy below is refused as unsealed
+        seal = None
+    out = []
+    for o in buys:
+        t = str(o.get("ticker") or "").strip().upper()
+        row = manifest.row(t)
+        if row is None:
+            # Step 6 refuses the same buy ("no manifest row"): nobody
+            # classified it, so nothing can authorize it.
+            out.append(f"order buy {t}: no manifest row for {t}")
+            continue
+        if variant_for_row(row) is None:
+            continue        # a stock row: no ETF seal applies
+        ok, reasons = verify_seal_against_row(
+            seal.for_ticker(t) if seal is not None else None, row,
+            manifest_sha256=manifest_sha)
+        if not ok:
+            out.append(f"order buy {t}: " + "; ".join(reasons))
+    return out
+
+
 def _enrich_decisions(
     blob_decisions: List[Dict[str, Any]],
     portfolio: Dict[str, Any],
@@ -654,13 +756,17 @@ def _enrich_decisions(
         # HIGH-15: weight is always computed from portfolio-state; no
         # LLM-supplied value can be trusted. Overwrite unconditionally.
         merged["current_weight_pct"] = weights.get(t, 0)
+        # Same rule for the other two programmatic fields: only a disk
+        # artifact may supply them. With no source the LLM's own values were
+        # kept verbatim (an `er: 999` persisted — loop-20261111 ISS-007).
+        merged.pop("thesis_snapshot", None)
+        merged.pop("report_refs", None)
         if t:
             reason, snap = _extract_thesis_snapshot(t)
             if reason == "schema_error":
                 schema_errors.append(t)
             if snap:
-                # Overwrite (not setdefault) — snapshot is derived from
-                # disk artifacts, which are the authoritative source.
+                # Derived from disk artifacts, the authoritative source.
                 merged["thesis_snapshot"] = snap
             refs = _latest_thesis_refs(t)
             if refs:
@@ -892,11 +998,19 @@ def _validate_blob_shape(
         # of bypassing it.
         linked = o.get("linked_decision")
         if isinstance(linked, str) and linked:
-            if "." in linked:
+            o_ticker = o.get("ticker")
+            # A ticker may itself contain a dot (BRK.B): read the link
+            # against the order's own ticker first, so "BRK.B" is the bare
+            # link and "BRK.B.buy" carries the action (loop-20261111
+            # ISS-093 — rpartition read "BRK.B" as ticker BRK, action B).
+            if isinstance(o_ticker, str) and linked == o_ticker:
+                l_ticker, l_action = linked, None
+            elif isinstance(o_ticker, str) and linked.startswith(o_ticker + "."):
+                l_ticker, l_action = o_ticker, linked[len(o_ticker) + 1:]
+            elif "." in linked:
                 l_ticker, _, l_action = linked.rpartition(".")
             else:
                 l_ticker, l_action = linked, None
-            o_ticker = o.get("ticker")
             if isinstance(o_ticker, str) and l_ticker != o_ticker:
                 errors.append(
                     f"orders_proposed[{i}] ({o_ticker}): "
@@ -1804,7 +1918,7 @@ def _orders_match_validation(blob_orders, validated_orders):
 
 
 def cmd_write(args: argparse.Namespace) -> int:
-    from scripts.cli_utils import write_pair_atomic
+    from scripts.cli_utils import copy_file_atomic, write_pair_atomic
     from scripts.delta.calendar import today_et
 
     # Validate output_dir format — enforces the SKILL.md contract that
@@ -1873,12 +1987,20 @@ def cmd_write(args: argparse.Namespace) -> int:
               f"{args.decisions_blob}: {type(exc).__name__}: {exc}",
               file=sys.stderr)
         return 2
+    # ONE read: the snapshot is parsed from, and both state-hash checks below
+    # compare, the same bytes. Re-opening the file to hash it let a state
+    # that read as S1 for the parse and S0 for the hash pass an S0 seal with
+    # an S1 snapshot (loop-20261111 ISS-085; validate.py already reads once).
+    import hashlib as _hl_state
     try:
-        state = _read_yaml(pathlib.Path(args.state))
-    except (OSError, yaml.YAMLError) as exc:
+        with open(args.state, "rb") as _sf_state:
+            _state_bytes = _sf_state.read()
+        state = yaml.safe_load(_state_bytes.decode("utf-8")) or {}
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         print(f"portfolio_log: cannot read state {args.state}: "
               f"{type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
+    state_sha = _hl_state.sha256(_state_bytes).hexdigest()
     try:
         macro = _read_json(pathlib.Path(args.macro))
     except (OSError, ValueError) as exc:
@@ -1920,6 +2042,53 @@ def cmd_write(args: argparse.Namespace) -> int:
             print(f"  - {e}", file=sys.stderr)
         return 2
 
+    # Split detection (plan 2026-11-11): refuse BEFORE the snapshot — an
+    # unsynced split values the old count at the new price. An allow-list:
+    # an order or exposure-changing decision passes only on a CLEARED ticker.
+    from scripts.corporate_actions import (EXPOSURE_ACTIONS, check_splits,
+                                           not_cleared_message)
+    try:
+        split_verdict = check_splits(
+            state, macro,
+            reports_root=pathlib.Path(getattr(args, "reports_root", "reports")))
+    except ValueError as exc:
+        print(f"portfolio_log: REFUSED — split check unavailable: {exc}",
+              file=sys.stderr)
+        return 2
+    split_refusals = [u["message"] for u in split_verdict.unreconciled]
+    for d in blob.get("decisions") or []:
+        if isinstance(d, dict) and d.get("action") in EXPOSURE_ACTIONS:
+            msg = not_cleared_message(split_verdict, d.get("ticker"))
+            if msg is not None:
+                split_refusals.append(f"decision {d.get('action')}: {msg}")
+    for o in blob.get("orders_proposed") or []:
+        if isinstance(o, dict):
+            msg = not_cleared_message(split_verdict, o.get("ticker"))
+            if msg is not None:
+                split_refusals.append(f"order {o.get('action')}: {msg}")
+    if split_refusals:
+        print("portfolio_log: REFUSED — split check:", file=sys.stderr)
+        for m in split_refusals:
+            print(f"  - {m}", file=sys.stderr)
+        return 2
+
+    etf_refusals = _etf_seal_refusals(blob, getattr(args, "etf_manifest", None),
+                                      getattr(args, "decision_seal", None),
+                                      getattr(args, "stress_test", None))
+    if etf_refusals:
+        # Same class as the other Step-8 refusals of an input that changed
+        # after validation (state, strategy, prices): the validated set no
+        # longer describes the inputs, so nothing is logged. The per-order
+        # rule still holds — re-running Step 6 rejects only the affected buy,
+        # and the sells log once the set is re-validated without it.
+        print("portfolio_log: REFUSED — an ETF buy's decision seal no longer "
+              "holds against the current artifacts. Re-run Step 6: it rejects "
+              "only that buy; drop it, re-validate the remaining orders, then "
+              "log them (the sells are logged then):", file=sys.stderr)
+        for m in etf_refusals:
+            print(f"  - {m}", file=sys.stderr)
+        return 2
+
     # compute programmatic parts
     portfolio_before = _compute_portfolio_before(state, prices)
     compact_macro = _compact_macro(macro)
@@ -1944,11 +2113,18 @@ def cmd_write(args: argparse.Namespace) -> int:
     # HIGH-14: fail-closed when any holding lacks a 'shares' field.
     # Silently defaulting to 0 would make the position invisible in the
     # snapshot and in weight/PnL math — indistinguishable from sold-out.
+    if portfolio_before.get("invalid_cash"):
+        print(f"portfolio_log: ERROR — cash {state.get('cash')!r} in "
+              f"portfolio-state.yaml is not a finite, non-negative amount; "
+              f"the account cannot be valued. Fix it and re-run.",
+              file=sys.stderr)
+        return 2
     if portfolio_before.get("missing_shares"):
         missing = portfolio_before["missing_shares"]
         print(
             f"portfolio_log: ERROR — {len(missing)} holding(s) have no "
-            f"'shares' field in portfolio-state.yaml: {missing}",
+            f"usable 'shares' value (missing, zero, negative, non-numeric "
+            f"or non-finite) in portfolio-state.yaml: {missing}",
             file=sys.stderr,
         )
         print(
@@ -2044,6 +2220,10 @@ def cmd_write(args: argparse.Namespace) -> int:
     for d in decisions:
         oo = open_by_ticker.get(d.get("ticker"))
         if not oo:
+            # A program field comes only from the state on disk: drop an
+            # LLM-supplied snapshot rather than log working orders that do
+            # not exist (loop-20261111 ISS-092; same rule as ISS-007).
+            d.pop("open_orders_snapshot", None)
             continue
         d["open_orders_snapshot"] = oo
         action = d.get("action")
@@ -2076,9 +2256,11 @@ def cmd_write(args: argparse.Namespace) -> int:
     _twp_tickers_with_orders = {
         o.get("ticker") for o in _twp_orders if o.get("ticker")
     }
+    from scripts.cli_utils import parse_portfolio_cash
     _twp_holdings, _twp_cash = _apply_orders(
         state.get("holdings", {}) or {},
-        float(state.get("cash", 0) or 0),  # fail-open-ok: $0 cash is a legit state (fully invested)
+        # Same rule as the snapshot (ISS-091); invalid cash was refused above.
+        parse_portfolio_cash(state.get("cash")),
         _twp_orders, prices,
     )
     _twp_total = _calc_account_value(_twp_holdings, prices, _twp_cash)
@@ -2142,13 +2324,7 @@ def cmd_write(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
-        import hashlib as _hl2
-        try:
-            with open(args.state, "rb") as _sf2:
-                _now_sha = _hl2.sha256(
-                    _sf2.read()).hexdigest()
-        except OSError:
-            _now_sha = None
+        _now_sha = state_sha            # the bytes the snapshot was parsed from
         if _now_sha != _ctx_sha:
             print(
                 f"portfolio_log: REFUSED — portfolio-state"
@@ -2271,12 +2447,7 @@ def cmd_write(args: argparse.Namespace) -> int:
             # present-and-mismatched → REFUSE; absent → legacy WARN.
             _v_state_sha = v.get("state_file_sha256")
             if isinstance(_v_state_sha, str) and _v_state_sha:
-                import hashlib as _hl
-                try:
-                    with open(args.state, "rb") as _sf:
-                        _cur_sha = _hl.sha256(_sf.read()).hexdigest()
-                except OSError:
-                    _cur_sha = None
+                _cur_sha = state_sha        # the bytes the snapshot was parsed from
                 if _cur_sha != _v_state_sha:
                     print(
                         f"portfolio_log: REFUSED — portfolio-state.yaml "
@@ -2548,6 +2719,29 @@ def cmd_write(args: argparse.Namespace) -> int:
     # through cli_utils helpers (matches run_meta.save convention).
     md_text = _render_md(log, (macro or {}).get("ticker_prices") or {})
 
+    # Re-check the state BEFORE anything touches the output directory
+    # (loop-20261111 ISS-095 / ISS-098): the snapshot and both hash checks
+    # above are bound to ONE read; this catches an edit made after it, and
+    # runs before any archive so a refusal leaves the directory untouched.
+    # Limits, stated plainly: a hash comparison cannot see an A->B->A edit
+    # between the two reads, and it is a check, not a lock — no writer
+    # protocol exists, so a window remains up to the first os.replace.
+    def _state_now_sha():
+        try:
+            with open(args.state, "rb") as _sf_now:
+                return _hl_state.sha256(_sf_now.read()).hexdigest()
+        except OSError:
+            return None
+
+    _now = _state_now_sha()
+    if _now != state_sha:
+        print(f"portfolio_log: REFUSED — portfolio-state.yaml changed (or became "
+              f"unreadable) since it was read for this log (read "
+              f"{state_sha[:12]}…, now {(_now or 'unreadable')[:12]}…). No new "
+              f"decisions were published and no archive was created; re-run "
+              f"against the current state.", file=sys.stderr)
+        return 2
+
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -2592,7 +2786,7 @@ def cmd_write(args: argparse.Namespace) -> int:
         # instant; a crash after the copy merely leaves a duplicate
         # archive next run (the while-loop suffixes it).
         import shutil
-        shutil.copy2(json_path, archive_json)
+        copy_file_atomic(json_path, archive_json)  # ISS-100: no partial archive
         if md_path.exists():
             # Closing round-4 F1: the pair replace is per-file atomic, so a
             # crash between the JSON and MD replaces can leave JSON=run B
@@ -2613,7 +2807,7 @@ def cmd_write(args: argparse.Namespace) -> int:
                 while md_archive.exists():
                     md_archive = out_dir / f"decisions.{_md_rid}-{n2}.md"
                     n2 += 1
-                shutil.copy2(md_path, md_archive)
+                copy_file_atomic(md_path, md_archive)
                 print(
                     f"[WARN] portfolio_log: canonical decisions.md carries "
                     f"run_id {_md_rid} but decisions.json carries "
@@ -2623,12 +2817,24 @@ def cmd_write(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
             else:
-                shutil.copy2(md_path, archive_json.with_suffix(".md"))
+                copy_file_atomic(md_path, archive_json.with_suffix(".md"))
         print(f"portfolio_log: archived prior same-day run -> {archive_json.name}")
 
     # Pair write: stages both tmps first, replaces JSON (canonical) then
     # MD. Per-file atomic; pair is not strictly atomic across an external
     # observer between the two replaces — see write_pair_atomic docstring.
+    # Same check once more, immediately before publish (an edit during the
+    # archive step). The canonical log is not replaced; an archive copy made
+    # just above may remain — said so, rather than rolled back.
+    _final_sha = _state_now_sha()
+    if _final_sha != state_sha:
+        print(f"portfolio_log: REFUSED — portfolio-state.yaml changed (or became "
+              f"unreadable) while this log was being written (read "
+              f"{state_sha[:12]}…, now {(_final_sha or 'unreadable')[:12]}…). "
+              f"The canonical decisions log was NOT replaced; an archive copy "
+              f"made by this run may remain. Re-run against the current state.",
+              file=sys.stderr)
+        return 2
     write_pair_atomic(log, str(json_path), md_text, str(md_path))
 
     print(f"portfolio_log: wrote {json_path}")
@@ -2925,6 +3131,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     w.add_argument("--constraints", default="strategy.compiled.yaml")
     w.add_argument("--stress-test", default=None, help="validate.py output JSON")
     w.add_argument("--output-dir", required=True)
+    w.add_argument("--etf-manifest", default=None,
+                   help="Step 4.5 .etf_manifest.json — re-verifies each ETF buy's seal")
+    w.add_argument("--decision-seal", default=None,
+                   help="Step 5.5 .etf_decision_ctx.json (with --etf-manifest)")
+    w.add_argument("--reports-root", default="reports",
+                   help="Stored-artifact root the split check reads")
     w.add_argument(
         "--allow-stale-constraints",
         action="store_true",

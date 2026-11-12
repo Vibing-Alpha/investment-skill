@@ -139,7 +139,8 @@ RUN_DATE=$("$PYBIN" -c "from scripts.delta.calendar import today_et; print(today
 REPORT_DIR="reports/monitor/$(echo "$RUN_DATE" | tr -d '-')"
 mkdir -p "$REPORT_DIR"
 "$PYBIN" -c '
-import datetime, pathlib, shutil, sys
+import datetime, pathlib, sys
+from scripts.cli_utils import copy_file_atomic
 d = pathlib.Path(sys.argv[1])
 names = ("monitor_probe.json", "action_plan.json", "digest.md")
 live = [d / n for n in names if (d / n).is_file() and (d / n).stat().st_size > 0]
@@ -158,7 +159,9 @@ for p in live:
     dst = p.with_name(p.stem + "." + stamp + p.suffix)
     if dst.exists():
         continue          # same file, same mtime - already archived
-    shutil.copy2(p, dst)
+    # Atomic: an interrupted copy leaves nothing at dst, so the exists()
+    # skip above can never adopt a half-written archive on retry.
+    copy_file_atomic(p, dst)
     print("archived " + p.name + " -> " + dst.name)
 ' "$REPORT_DIR" \
   || { echo "FATAL: could not archive the earlier same-day run; a rerun would destroy it. Fix what the error names and re-run this block." >&2; exit 1; }

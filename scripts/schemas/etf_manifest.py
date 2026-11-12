@@ -326,12 +326,22 @@ def validate_etf_manifest(raw: Any) -> EtfManifest:
     return EtfManifest(rows=rows, raw=raw)
 
 
-def load_etf_manifest(path: str | Path) -> EtfManifest:
+def load_etf_manifest_with_sha256(path: str | Path) -> tuple[EtfManifest, str]:
+    """The validated manifest AND the sha256 of the very bytes it was parsed
+    from — ONE read. Parsing and hashing in two reads let an atomic replace
+    between them bind a digest to a version nobody validated (loop-20261111
+    ISS-019). Every consumer that binds a manifest digest uses this."""
+    import hashlib
     path = Path(path)
     try:
-        raw = json.loads(path.read_bytes().decode("utf-8"))
+        data = path.read_bytes()
+        raw = json.loads(data.decode("utf-8"))
     except FileNotFoundError:
         raise
     except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise _err("<file>", f"unreadable: {exc}") from exc
-    return validate_etf_manifest(raw)
+    return validate_etf_manifest(raw), hashlib.sha256(data).hexdigest()
+
+
+def load_etf_manifest(path: str | Path) -> EtfManifest:
+    return load_etf_manifest_with_sha256(path)[0]

@@ -121,6 +121,15 @@ def write_reuse_path(
                 "a prior-run copy (fresh-destination guard).",
                 file=sys.stderr,
             )
+            # Kept is not exempt from the past-catalyst rule: a weekend rerun
+            # lands in the last session's dir, where yesterday's catalysts are
+            # now past (loop-20261111 ISS-074). Same prune as the reuse path.
+            cal = cur.get("catalyst_calendar")
+            if isinstance(cal, list):
+                pruned = prune_past(cal, today_et())
+                if pruned != cal:
+                    cur["catalyst_calendar"] = pruned
+                    _atomic_write_guard(cur, str(dst_path))
             _atomic_write_guard(
                 {
                     "status": "fresh",

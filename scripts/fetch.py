@@ -41,6 +41,7 @@ from scripts.constants import (
     REQUIRED_10Q_ITEMS,
 )
 from scripts.cli_utils import write_output as _cli_write_output
+from scripts.corporate_actions import build_split_record, latest_share_row, share_basis_verdict
 from scripts.cli_utils import write_text_atomic as _cli_write_text_atomic
 from scripts.cli_utils import (
     promote_segmented_on_filing_notes,
@@ -225,31 +226,10 @@ def write_adr_anchor(classification: Dict, output_path: Path) -> None:
 
 
 def _latest_shares_outstanding(financials_data: Dict) -> Optional[float]:
-    """Most-current diluted share count for market-cap reconciliation.
-
-    Prefers the latest balance sheet's point-in-time `outstanding_shares`
-    (statement arrays are NEWEST-first → index [0]); falls back to the
-    income statement's diluted then basic weighted-average shares. Returns
-    None when no positive share count is available.
-    """
-    fin = financials_data or {}
-    bs = fin.get("balance_sheets") or []
-    if bs:
-        for key in ("outstanding_shares", "shares_outstanding",
-                    "common_shares_outstanding"):
-            v = bs[0].get(key)
-            if (isinstance(v, (int, float)) and not isinstance(v, bool)
-                    and math.isfinite(v) and v > 0):
-                return float(v)
-    inc = fin.get("income_statements") or []
-    if inc:
-        for key in ("weighted_average_shares_diluted",
-                    "weighted_average_shares"):
-            v = inc[0].get(key)
-            if (isinstance(v, (int, float)) and not isinstance(v, bool)
-                    and math.isfinite(v) and v > 0):
-                return float(v)
-    return None
+    """Most-current share count for market-cap reconciliation, or None —
+    `corporate_actions.latest_share_row` without the row date."""
+    row = latest_share_row(financials_data)
+    return row[0] if row else None
 
 
 def _resolve_is_adr(profile: object, fallback_is_adr: bool) -> bool:
@@ -314,7 +294,7 @@ def _repair_financials_currency_marker(financial_output: Dict) -> None:
 
     The mix is created by the H-block's `compute_adr_valuation_correction`,
     which runs DL3c `apply_fx_conversion` IN PLACE on the shared statements,
-    converting only the 12-field master set to USD and leaving the rest native.
+    converting only the ADR_CORRECT_MONEY_FIELDS set to USD and leaving the rest native.
     Run AFTER that (here, on the final saved object) so the repair sees the mix
     and converts the remaining native fields to USD. On success the statement
     is fully USD + carries a `currency_consistency` repaired marker; on
@@ -332,7 +312,7 @@ def _repair_financials_currency_marker(financial_output: Dict) -> None:
             f"    [WARN] mixed-currency statements REPAIRED to USD (implied FX "
             f"{repair['implied_fx_by_period']}, "
             f"{len(repair.get('converted_fields', []))} fields). The ADR valuation "
-            f"correction converts only the 12-field master set in place; the "
+            f"correction converts only the ADR_CORRECT_MONEY_FIELDS set in place; the "
             f"remaining native fields are reconciled here.",
             file=sys.stderr,
         )
@@ -343,7 +323,7 @@ def _repair_financials_currency_marker(financial_output: Dict) -> None:
             "violations": repair.get("violations", []),
             "reason": repair.get("reason"),
             # Self-document the partial-conversion trap. The rows are left in the
-            # post-H-block mix (12-field master set in USD, rest native) but each
+            # post-H-block mix (ADR_CORRECT_MONEY_FIELDS set in USD, rest native) but each
             # row STILL carries currency:"USD" — load-bearing for the valuation/FX
             # producers, so the tag must stay "USD". Those producers do NOT read
             # this marker, and none double-converts: extract_fcf +
@@ -381,7 +361,7 @@ def _growth_stock_mode_reconciled(
     """Run growth-stock-mode detection on currency-RECONCILED financials.
 
     The H-block (`compute_adr_valuation_correction`) leaves `financials_data`
-    in a per-field currency mix (12-field master set in USD, rest native JPY).
+    in a per-field currency mix (ADR_CORRECT_MONEY_FIELDS set in USD, rest native JPY).
     Growth-stock-mode reads balance-sheet `cash_and_equivalents` +
     `current_investments` + `total_assets`, so a naive detect computes
     cash_ratio from USD cash + native investments over a native total_assets —
@@ -408,6 +388,7 @@ def _reconcile_market_cap(
     *,
     is_adr: bool = False,
     divergence_threshold: float = 0.25,
+    split_record=None,
 ) -> Optional[Dict]:
     """Correct a stale provider `market_cap` against price × shares.
 
@@ -438,9 +419,20 @@ def _reconcile_market_cap(
     if (not isinstance(price, (int, float)) or isinstance(price, bool)
             or not math.isfinite(price) or price <= 0):
         return None
-    shares = _latest_shares_outstanding(financials_data)
-    if shares is None:
+    share_row = latest_share_row(financials_data)
+    if share_row is None:
         return None
+    shares, shares_as_of = share_row
+    # Share-basis gate (plan 2026-11-12, loop-20261111 ISS-081): after a split
+    # dated past the share count, price (split-adjusted) x the reported count
+    # mixes two bases — the provider's cap is right and the override would be
+    # wrong (probe: 20bn overwritten with 10bn, P/S 5.0 -> 2.5). The verdict
+    # uses the date of the row the count came from, which may be an older
+    # income statement. Refuse and say why; never rescale.
+    basis, basis_detail = share_basis_verdict(split_record, shares_as_of)
+    if basis != "ok":
+        return {"status": "skipped", "reason": basis, "detail": basis_detail,
+                "shares_as_of": shares_as_of}
     implied = float(price) * shares
     if not math.isfinite(implied):
         return None
@@ -2063,7 +2055,7 @@ def _reconcile_financials_currency(financial_output: dict) -> None:
 
     # NOTE: mixed-currency detection + repair does NOT run here. The mix is
     # created LATER (the H-block's compute_adr_valuation_correction runs DL3c
-    # apply_fx_conversion in place, converting only the 12-field master set to
+    # apply_fx_conversion in place, converting only the ADR_CORRECT_MONEY_FIELDS set to
     # USD). Running detect here would see the still-consistent pre-H-block
     # statement and miss it. The detect+repair therefore runs at the
     # financial_output save boundary — see `_repair_financials_currency_marker`.
@@ -2283,11 +2275,14 @@ def _main_impl(
     # meta block reused by Category A to avoid a redundant 5d API call)
     # ==================================================================
     _raw_daily_chart = None
+    _split_record = build_split_record(None)
     if _should_fetch("01_price_data"):
         print("\n[A2] Fetching Historical Prices...", file=sys.stderr)
         historical_result = fetch_historical_prices(ticker)
         historical_data = historical_result.data.get("result", {})
         _raw_daily_chart = historical_result.data.get("raw_daily_chart", {})
+        _split_record = build_split_record(
+            _raw_daily_chart, historical_result.data.get("raw_weekly_split_chart"))
         historical_status = historical_result.status
         category_statuses["historical"] = _derive_category_status(
             historical_result,
@@ -3251,8 +3246,15 @@ def _main_impl(
     # is unaffected. See tests/test_market_cap_reconcile.py
     # ::test_eps_consistency_passes_after_market_cap_reconciliation.
     if _eps_inputs_ready:
-        _early_mc = _reconcile_market_cap(price_data, financials_data, is_adr=is_adr)
-        if _early_mc and _early_mc.get("status") in ("corrected", "filled"):
+        _early_mc = _reconcile_market_cap(price_data, financials_data, is_adr=is_adr,
+                                          split_record=_split_record)
+        if _early_mc and _early_mc.get("status") == "skipped":
+            # Persisted so the refusal is visible in 01_price_data; nothing
+            # is overridden or propagated (plan 2026-11-12, ISS-081).
+            price_data["market_cap_reconciliation"] = _early_mc
+            print(f"    market_cap NOT reconciled ({_early_mc['reason']}): "
+                  f"{_early_mc['detail']}", file=sys.stderr)
+        elif _early_mc and _early_mc.get("status") in ("corrected", "filled"):
             price_data["market_cap_reconciliation"] = _early_mc
             _propagate_market_cap_to_metrics(metrics_data, _early_mc)
             _early_div = _early_mc.get("divergence_pct")
@@ -3885,8 +3887,13 @@ def _main_impl(
         # field (Yahoo chart meta.marketCap) can be stale for fast-moving
         # stocks; correct it so downstream valuation multiples aren't silently
         # computed off a lagged cap (see _reconcile_market_cap docstring).
-        mc_reconciliation = _reconcile_market_cap(price_data, financials_data, is_adr=is_adr)
-        if mc_reconciliation and mc_reconciliation.get("status") in ("corrected", "filled"):
+        mc_reconciliation = _reconcile_market_cap(price_data, financials_data, is_adr=is_adr,
+                                                  split_record=_split_record)
+        if mc_reconciliation and mc_reconciliation.get("status") == "skipped":
+            price_data["market_cap_reconciliation"] = mc_reconciliation
+            print(f"    market_cap NOT reconciled ({mc_reconciliation['reason']}): "
+                  f"{mc_reconciliation['detail']}", file=sys.stderr)
+        elif mc_reconciliation and mc_reconciliation.get("status") in ("corrected", "filled"):
             price_data["market_cap_reconciliation"] = mc_reconciliation
             # Push the same correction into metrics_snapshot so its cap-derived
             # multiples (P/E, P/S, P/B, PEG, EV/EBITDA, EV/Rev, FCF yield) are
@@ -3909,6 +3916,12 @@ def _main_impl(
             "snapshot": price_data,
             "historical": historical_data,
             "beta": beta_info,
+            # Split events the daily chart already carries (events=split),
+            # with the session they are complete from (plan 2026-11-12,
+            # ISS-081): price history is split-adjusted, statement share
+            # counts may not be, and only this record can tell a split
+            # after the latest filing from none.
+            "splits": _split_record,
         }
         save_json(price_output, output_dir / "01_price_data.json")
         print("    01_price_data.json", file=sys.stderr)
@@ -3932,7 +3945,7 @@ def _main_impl(
         if "currency_consistency" in financials_data:
             financial_output["currency_consistency"] = financials_data["currency_consistency"]
         # Mixed-currency detect + repair at the save boundary (AFTER the H-block
-        # may have converted only the 12-field master set in place). Produces a
+        # may have converted only the ADR_CORRECT_MONEY_FIELDS set in place). Produces a
         # clean all-USD statement + repaired marker, or flags unrepairable.
         _repair_financials_currency_marker(financial_output)
         # P1 (SNDK): flag extreme-QoQ quarters (real cyclical peak vs corrupt)

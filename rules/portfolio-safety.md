@@ -104,6 +104,22 @@ compile-stage coercion:
   active (`min_cash`, `max_single_position`, `max_sector`), holdings
   without a price emit `missing_price` and fail the validation.
 
+### Splits between runs (`scripts/corporate_actions.py`)
+
+A split that took effect between runs leaves pre-split numbers that read as
+plausible (SOXX 3-for-1, 2026-11-05: the unsynced count read as a two-thirds
+drawdown, and the stored thesis levels as an invalidation). One function,
+`check_splits`, reads `macro.json:ticker_splits` and is called by the
+`/portfolio` Step 4 early stop, by `validate` (`split_unreconciled`,
+`split_not_cleared`, `split_check_unavailable`) and by `portfolio_log`. A held or order-only ticker with
+a split effective on `D` is reconciled ONLY by `synced_as_of >= D` — the
+owner's statement that count, basis and working orders were copied from the
+broker after it adjusted them; matching arithmetic is never proof. A thesis
+authored on or before a split day is pre-split, and no order or
+`buy` / `add` / `reduce` / `exit` passes on it (`hold` / `skip` do). Unknown
+split history blocks like an unreconciled split; the remedy is a macro
+re-fetch, not a state sync. Detection and refusal only — nothing is rescaled.
+
 ## Stress Test
 
 The stress test runs unconditionally, even with zero hard constraints.

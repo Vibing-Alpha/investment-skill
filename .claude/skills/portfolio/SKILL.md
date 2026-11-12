@@ -452,6 +452,9 @@ known until each runs.
   ticker's row in `decisions.md` so the audit shows decisions were
   made on stale data. Include a prominent "⚠ stale data" note in
   the decision summary.
+  **A missing reply is not a choice:** when no reply can come (an
+  unattended run), take `[s]` and write `defaulted: no reply` beside that
+  note — never present it as the user's choice (feedback 2026-11-11 #9).
   **Legacy or loader-invalid artifacts must not lose their degradation
   signal here.** A `stale_bq` conflates age with degradation, and a raw
   read must not resurrect what the typed loader rejects — so for each
@@ -525,6 +528,11 @@ For tickers with `investment_thesis.json`, read the **full file** (~10KB).
 
 ## Step 4: Fetch Macro Data
 
+`{ALL_TICKERS_SPACE_SEPARATED}` below = every ticker in holdings + watchlist +
+every `open_orders` ticker, space-separated. Include the order-only ones: the
+split check after this block requires each ticker's history by name, and a
+ticker the fetch left out stops the run until the fetch includes it.
+
 ```bash
 cd "<captured-abs-ROOT>" || { echo "FATAL: cannot cd to the resolved repo root — it has moved or vanished. Do NOT continue from the current directory: if it happens to be another stock-v7 checkout, this run silently writes into the wrong repo." >&2; exit 1; }
 PYBIN="$PWD/.venv/bin/python"; [ -x "$PYBIN" ] || PYBIN="$PWD/.venv/Scripts/python.exe"; [ -x "$PYBIN" ] || PYBIN=python3
@@ -596,6 +604,13 @@ hollow_t = sorted(t for t in set(held) | set(tp) if hollow(t))
 idx = ((doc.get("regime_inputs") or {}).get("indices")) or {}
 legs = [i for i in ("SPY", "QQQ", "^DJI")
         if (idx.get(i) or {}).get("close") is None]
+# A null gauge means its exact session window could not be established. It
+# is unknown, not neutral, and it does not stop the run (only a null close does).
+vx = (doc.get("regime_inputs") or {}).get("vix") or {}
+gauges = [i + "." + k for i in ("SPY", "QQQ", "^DJI") if i not in legs
+          for k in ("ma50", "ma200", "high_52w") if (idx.get(i) or {}).get(k) is None]
+if doc.get("regime_inputs") and vx.get("ma20") is None:
+    gauges.append("VIX.ma20")
 for t in warn_t:
     print("NOTE unanchored watchlist ticker " + t + " (last bar " + str(bar(t))
           + ") - it cannot carry a buy/add this run")
@@ -613,6 +628,9 @@ for t in hollow_t:
 for t in stop_t:
     print("STOP unanchored HOLDING " + t + " (last bar " + str(bar(t))
           + ") - every closing-basis fact behind it is unknown", file=sys.stderr)
+for g in gauges:
+    print("NOTE regime gauge " + g + " is null (its exact session window cannot"
+          " be established or lacks usable closes) - unknown, not neutral")
 for i in legs:
     print("STOP regime index " + i + " has a null close", file=sys.stderr)
 sys.exit(1 if (stop_t or legs) else 0)
@@ -625,8 +643,55 @@ relay which tickers / legs it named and STOP. A missing or unreadable
 `macro.json` also exits non-zero — the gate proves coverage, it never assumes
 it.
 
-Where `{ALL_TICKERS}` = all tickers from holdings + watchlist, substituted
-by you per block. The run-day directory is the **ET calendar day**, derived
+**Split check — run it next, before Step 4.5.** A split or reverse split that
+took effect between runs leaves pre-split numbers that still read as
+plausible: a share count, a per-share `cost_basis` and working orders in
+`portfolio-state.yaml` (SOXX 3-for-1 on 2026-11-05 read as a two-thirds
+drawdown), and price levels in a stored thesis (a level written at ~480 reads
+as an invalidation at ~174). The block below writes
+`reports/portfolio/$ETDAY/.split_check.json` and prints one line per finding.
+What each outcome requires:
+
+- **Non-zero exit ⇒ STOP before Step 5** and show the stderr. Each
+  `UNRECONCILED` line names its own remedy. A **known split**: a pre-analysis
+  state sync — copy the count, the per-share `cost_basis` and every working
+  order on that ticker from the broker once the broker shows the adjusted
+  position, then set `synced_as_of: <date>` on the holding (on each order,
+  for a ticker that is not held), and start the run over (the rule for any
+  refusal whose remedy edits state). The arithmetic in the line is a hint
+  from the last pre-split decision log, not a verdict: a trade since that log
+  changes it. **Unknown history**: re-run the macro fetch above and then this
+  check; no split date exists to attest against, so a state sync cannot clear
+  it.
+- **At ANY exit status, exit 0 included**, read `pre_split_thesis` in the
+  output and act on each ticker's `reason`: `unknown_history` → re-run the
+  macro fetch and this check (a thesis refresh does not touch `macro.json`);
+  any other reason → re-run its thesis skill (`/investment-thesis` or
+  `/etf-thesis`) on a session after the split and then re-run this check
+  (Step 5 reads the verdict this block writes, so a refresh it has not seen
+  changes nothing), or author `hold` / `skip` on that ticker and give that
+  reason. Until then Step 6 fails any proposed order
+  on it and Step 8 refuses a `buy` / `add` / `reduce` / `exit`.
+  `carried_by_refusal` (a held fund whose refreshes keep refusing) names in
+  its own message what can clear it.
+- An order, or a `buy` / `add` / `reduce` / `exit`, on a ticker this check did
+  not cover is refused at Step 6 and Step 8: add the ticker to the watchlist
+  and re-run the macro fetch and this check.
+
+```bash
+cd "<captured-abs-ROOT>" || { echo "FATAL: cannot cd to the resolved repo root — it has moved or vanished. Do NOT continue from the current directory: if it happens to be another stock-v7 checkout, this run silently writes into the wrong repo." >&2; exit 1; }
+PYBIN="$PWD/.venv/bin/python"; [ -x "$PYBIN" ] || PYBIN="$PWD/.venv/Scripts/python.exe"; [ -x "$PYBIN" ] || PYBIN=python3
+ETDAY=$("$PYBIN" -c "from scripts.delta.calendar import today_et; print(today_et().strftime('%Y%m%d'))")
+[ -n "$ETDAY" ] || { echo "FATAL: could not resolve ETDAY" >&2; exit 1; }
+"$PYBIN" -m scripts.corporate_actions check \
+  --state portfolio-state.yaml \
+  --macro "reports/portfolio/$ETDAY/macro.json" \
+  --output "reports/portfolio/$ETDAY/.split_check.json" \
+  || { echo "FATAL: split check refused - follow the remedy each line above names; do NOT proceed to Step 5" >&2; exit 1; }
+```
+
+Where `{ALL_TICKERS_SPACE_SEPARATED}` is defined at the top of this step and
+substituted by you. The run-day directory is the **ET calendar day**, derived
 in-shell as `$ETDAY` inside EVERY block that touches `reports/portfolio/`
 (never substituted by you, never carried across blocks — a local-timezone
 "today" lands the run in the wrong dir and Step 8 hard-rejects a non-ET
@@ -707,6 +772,13 @@ proceeding**:
   reading to the anchored `regime_inputs` block, and the live `market.*`
   values are what that block exists to exclude — so a null leg means the
   principle that reads it has no lawful input at all.
+  A `null` `ma50` / `ma200` / `high_52w` / `vix.ma20` means its exact session
+  window could not be established: the history is shorter than the window,
+  the three-index calendar is unavailable, or a session in the window has no
+  usable close. It does NOT stop the run. The gauge is unknown: a principle
+  that reads it cannot conclude the index is above or below it, and
+  `_classify_regime` already answers `mixed` with "Macro signals incomplete"
+  for a null `ma50` or VIX `ma20`.
   To be exact about what this does and does not prevent: the decision log's
   own `_classify_regime` already fails CLOSED on a missing leg (it answers
   `mixed` and says "Macro signals incomplete"), so nothing mis-classifies
@@ -1001,6 +1073,17 @@ Assemble the full context and reason through the decision framework:
    condition is evidence the argument needs re-examining. Absent such a
    judgement, a held ETF that may not be entered is limited to hold, reduce or
    exit, and a watchlist-only one to skip.
+
+10. **Split check** — `reports/portfolio/$ETDAY/.split_check.json` (Step 4).
+   `pre_split_thesis` lists the tickers whose stored thesis conditions are
+   pre-split: their price levels are not usable this run, so they cannot
+   support a fired trigger, an entry or an exit, and no order or
+   `buy` / `add` / `reduce` / `exit` passes on them. `split_dates` lists every
+   ticker with a split in the window, cleared ones included. For each, every
+   price level carried from a run dated BEFORE that split — Step 0's prior
+   `invalidation_trigger`, `orders_proposed` and `rejected_orders` — is
+   pre-split: supersede it with that reason, and never read it as fired (a
+   3-for-1 split puts a 450 trigger above a price of ~174).
 
 Produce per-ticker decisions with specific order recommendations.
 
@@ -1391,6 +1474,8 @@ ETDAY=$("$PYBIN" -c "from scripts.delta.calendar import today_et; print(today_et
   --macro "reports/portfolio/$ETDAY/macro.json" \
   --constraints strategy.compiled.yaml \
   --stress-test "reports/portfolio/$ETDAY/.validator_output.json" \
+  --etf-manifest "reports/portfolio/$ETDAY/.etf_manifest.json" \
+  --decision-seal "reports/portfolio/$ETDAY/.etf_decision_ctx.json" \
   --output-dir "reports/portfolio/$ETDAY" \
   || { echo "REFUSED: portfolio_log write — decisions.json was NOT written. The validator output is KEPT at reports/portfolio/$ETDAY/.validator_output.json. See 'If the log write refuses' below — fix and re-run this step; do NOT write state to get past it." >&2; exit 1; }
 
@@ -1455,6 +1540,13 @@ re-authoring to produce a new one — would stamp the CURRENT state as though it
 had been the authoring state, and the logger's own offer to "delete the file and
 proceed unsealed" throws the check away entirely. Do neither: **discard the run
 and restart from the beginning**, exactly as for a mismatch.
+
+**An ETF decision-seal refusal goes back to Step 6, not to the beginning.** It
+means an ETF buy's bound thesis / profile / market snapshot, or the manifest
+itself, changed after Step 6 validated. Re-run Step 6: it rejects only that buy.
+Drop it, re-validate the remaining orders, and log them — the sells are logged
+then. A seal failure never withholds a sell; it withholds the log until the
+set is validated against what is on disk.
 
 ⚠ **If the remedy requires touching `portfolio-state.yaml`, this run is over.**
 Some refusals do ask for that — an absent `open_orders` key tells you to write

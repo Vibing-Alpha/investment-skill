@@ -232,7 +232,19 @@ exposure. Do not forecast rates.
 Both are non-empty lists of `forward_condition`. This is the part that earns
 its place — a thesis with no falsification is a story.
 
-Entry conditions say what would make this a buy you would act on. Invalidation
+Entry conditions say what would make this a buy you would act on.
+
+**At least one entry condition is a price level.** It watches
+`ticker_price_structure.<TICKER>.anchor_close` (artifact
+`etf_market_snapshot`) against a level read from a field you cite — a close
+above `prior_high_close` (a breakout), or a pullback to
+`moving_averages.ma50` / `moving_averages.ma200` — and the statement shows
+where the threshold came from. Indicator conditions (MACD, volume, relative
+strength) may stand beside it, never instead of it: without a price line no
+reader can say at what price the fund is worth acting on. When the level you would use is null (a young fund, a window with a
+hole), say so and use one that exists.
+
+Invalidation
 conditions say what would make you stop believing the thesis, and they must be
 things that could actually happen and would actually be observable in one of
 the two artifacts.

@@ -9,6 +9,7 @@ import math
 import os
 import re
 import sys
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -53,11 +54,15 @@ def write_output(result, output_path):
         out_dir.mkdir(parents=True, exist_ok=True)
         fd, tmp_path = tempfile.mkstemp(dir=str(out_dir), suffix=".tmp")
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as tmp_f:
+            tmp_f = os.fdopen(fd, "w", encoding="utf-8")
+            fd = None                      # the file object owns it now
+            with tmp_f:
                 tmp_f.write(output_json)
                 tmp_f.write("\n")
             os.replace(tmp_path, output_path)
-        except Exception:
+        except BaseException:              # incl. KeyboardInterrupt: never leave the temp (ISS-028)
+            if fd is not None:             # fdopen failed: nobody owns it (ISS-010)
+                os.close(fd)
             try:
                 os.unlink(tmp_path)
             except OSError:
@@ -90,15 +95,44 @@ def write_text_atomic(text, output_path):
     out_dir.mkdir(parents=True, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(dir=str(out_dir), suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as tmp_f:
+        tmp_f = os.fdopen(fd, "w", encoding="utf-8")
+        fd = None                          # the file object owns it now
+        with tmp_f:
             tmp_f.write(text)
         os.replace(tmp_path, output_path)
-    except Exception:
+    except BaseException:                  # incl. KeyboardInterrupt: never leave the temp (ISS-028)
+        if fd is not None:                 # fdopen failed: nobody owns it (ISS-010)
+            os.close(fd)
         try:
             os.unlink(tmp_path)
         except OSError:
             pass
         raise
+
+
+def copy_file_atomic(src, dst) -> None:
+    """Copy `src` to `dst` so that `dst` either does not exist or is complete.
+
+    A plain `shutil.copy2` interrupted mid-write (ENOSPC, I/O error, a killed
+    process) leaves a partial file AT the destination, and every caller that
+    retries with "skip if the destination exists" then adopts it as finished
+    (loop-20261111 ISS-021/022). The copy goes to a same-directory temp file
+    (metadata included, like copy2) and is published with `os.replace`.
+    """
+    dst = Path(dst)
+    fd, tmp = tempfile.mkstemp(dir=str(dst.parent), prefix="." + dst.name + ".",
+                               suffix=".tmp")
+    os.close(fd)
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+        tmp = None
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def write_pair_atomic(json_data, json_path, text, text_path):
@@ -124,16 +158,25 @@ def write_pair_atomic(json_data, json_path, text, text_path):
     json_dir.mkdir(parents=True, exist_ok=True)
     text_dir.mkdir(parents=True, exist_ok=True)
 
-    j_fd, j_tmp = tempfile.mkstemp(dir=str(json_dir), suffix=".tmp")
-    t_fd, t_tmp = tempfile.mkstemp(dir=str(text_dir), suffix=".tmp")
+    # Every acquisition sits INSIDE the try, and a descriptor is marked
+    # handed-off the moment fdopen owns it (its `with` closes it from then
+    # on), so the finally can close exactly the ones nobody owns yet. The
+    # second mkstemp used to sit outside the try and leak the first temp
+    # file and its fd (loop-20261111 ISS-010).
+    j_fd = t_fd = b_fd = None
+    j_tmp = t_tmp = None
     j_backup = None
     try:
-        with os.fdopen(j_fd, "w", encoding="utf-8") as f:
-            f.write(json_out)
+        j_fd, j_tmp = tempfile.mkstemp(dir=str(json_dir), suffix=".tmp")
+        t_fd, t_tmp = tempfile.mkstemp(dir=str(text_dir), suffix=".tmp")
+        f = os.fdopen(j_fd, "w", encoding="utf-8")
         j_fd = None
-        with os.fdopen(t_fd, "w", encoding="utf-8") as f:
-            f.write(text)
+        with f:
+            f.write(json_out)
+        f = os.fdopen(t_fd, "w", encoding="utf-8")
         t_fd = None
+        with f:
+            f.write(text)
         # Snapshot the current canonical JSON so a failed text commit can
         # roll it back, then PARK it at a deterministic dot-file sibling
         # (feedback 2026-08-30(b) ①). The cleanup unlink below is
@@ -151,7 +194,9 @@ def write_pair_atomic(json_data, json_path, text, text_path):
         # behaviour rather than costing the caller its commit.
         if os.path.exists(json_path):
             b_fd, j_backup = tempfile.mkstemp(dir=str(json_dir), suffix=".tmp")
-            with os.fdopen(b_fd, "wb") as bf:
+            bf = os.fdopen(b_fd, "wb")
+            b_fd = None                    # the file object owns it now
+            with bf:
                 with open(json_path, "rb") as cf:
                     bf.write(cf.read())
             j_parked = str(json_dir / ("." + Path(json_path).name + ".rollback"))
@@ -160,22 +205,46 @@ def write_pair_atomic(json_data, json_path, text, text_path):
                 j_backup = j_parked
             except OSError:
                 pass
-        # Both tmps are on disk; commit in canonical-first order.
-        os.replace(j_tmp, json_path)
-        j_tmp = None
+        # Both tmps are on disk; commit in canonical-first order. Any
+        # exception — KeyboardInterrupt included — after the JSON is
+        # published and before the text is, rolls the JSON back. Published
+        # is read from the files, not from a flag set after the call: a
+        # signal can land after os.replace returns and before the next
+        # bytecode (loop-20261111 ISS-039).
         try:
+            os.replace(j_tmp, json_path)
+            j_tmp = None
             os.replace(t_tmp, text_path)
             t_tmp = None
-        except OSError:
+        except BaseException:
+            json_published = j_tmp is None or not os.path.exists(j_tmp)
+            text_published = t_tmp is None or not os.path.exists(t_tmp)
+            if not json_published or text_published:
+                raise                      # nothing to roll back / pair complete
+            j_tmp = None                   # moved onto json_path already
             # Roll the canonical JSON back so the pair stays one generation.
+            # The copy is released from cleanup BEFORE the attempt: if the
+            # rollback fails or is interrupted, or the diagnostic below
+            # cannot be printed, the only copy of the previous JSON survives
+            # and the original exception still propagates (loop-20261111
+            # ISS-080 / ISS-084).
+            kept, j_backup = j_backup, None
             try:
-                if j_backup is not None:
-                    os.replace(j_backup, json_path)
-                    j_backup = None
+                if kept is not None:
+                    os.replace(kept, json_path)
                 else:
                     os.unlink(json_path)
-            except OSError:
-                pass  # rollback best-effort; the raise below is loud
+            except OSError as rb_exc:
+                if kept is not None:
+                    try:
+                        print(f"[write_pair_atomic] rollback of {json_path} failed "
+                              f"({rb_exc}); the previous JSON is kept at {kept}",
+                              file=sys.stderr)
+                    except Exception:
+                        # A closed stderr raises ValueError, not OSError; the
+                        # diagnostic must never replace the publish error
+                        # (ISS-087). A user interrupt (BaseException) still wins.
+                        pass
             raise
         if j_backup is not None:
             try:
@@ -184,6 +253,12 @@ def write_pair_atomic(json_data, json_path, text, text_path):
                 pass
             j_backup = None
     finally:
+        for fd in (j_fd, t_fd, b_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         # Cleanup any unclaimed tmp paths on early failure.
         for tmp in (j_tmp, t_tmp, j_backup):
             if tmp:
@@ -191,6 +266,28 @@ def write_pair_atomic(json_data, json_path, text, text_path):
                     os.unlink(tmp)
                 except OSError:
                     pass
+
+
+def parse_portfolio_cash(raw) -> float:
+    """The one rule for a portfolio's cash value (loop-20261111 ISS-091).
+
+    Absent / null cash is $0 (fully invested). A present value must be a
+    finite, non-negative number (a numeric string is accepted, as the
+    validator always did); a bool, non-numeric, non-finite, overflowing or
+    negative value raises ValueError("invalid_cash: ..."). Callers decide the
+    consequence — the validator records a violation, the logger refuses.
+    """
+    if raw is None:
+        return 0.0
+    if isinstance(raw, bool):
+        raise ValueError(f"invalid_cash: {raw!r} is a bool, not an amount")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"invalid_cash: {raw!r} is not a number") from exc
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"invalid_cash: {raw!r} is not a finite, non-negative amount")
+    return value
 
 
 def parse_bool_flag(value, flag_name, prefix):

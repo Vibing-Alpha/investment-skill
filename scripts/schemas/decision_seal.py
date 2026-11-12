@@ -26,7 +26,11 @@ Two rules are load-bearing and easy to get subtly wrong:
   a document grading its own exam.
 - **A seal failure refuses only the affected ETF buy.** It never suppresses a
   sell and never fails the set. A stale artifact is a reason not to open a
-  position, not a reason to be unable to close one.
+  position, not a reason to be unable to close one. At Step 6 that is a
+  per-order verdict. At Step 8 a failed re-check refuses the LOG, like every
+  other input that changed after validation (state, strategy, prices): the
+  run goes back to Step 6, which rejects only that buy, and the sells are
+  logged once the remaining set is re-validated.
 """
 
 from __future__ import annotations
@@ -197,4 +201,53 @@ def verify_seal_against_row(seal: Optional[Mapping[str, Any]], row,
         elif seal_value != row_value:
             reasons.append(f"seal {seal_field} disagrees with the manifest's "
                            f"{row_field}")
+    if not reasons:
+        reasons.extend(_bound_artifact_reasons(raw, required))
     return (not reasons), reasons
+
+
+# The run-directory layout scripts.etf.manifest reads the profile from
+# (`<run_dir>/data/etf_profile.json`, beside `<run_dir>/etf_thesis.json`).
+# The strict manifest row carries no profile path, so the profile is found
+# from the thesis path the row does carry.
+_PROFILE_REL = ("data", "etf_profile.json")
+
+
+def _bound_artifact_reasons(raw, required) -> list[str]:
+    """Re-read the bytes the manifest row was built from (loop-20261111
+    ISS-004). Hash agreement between seal and manifest only proves the two
+    files agree with each other; an artifact replaced or deleted after the
+    manifest was built left both agreeing about bytes that no longer exist.
+    Only the paths the row names are read — never "the latest analysis",
+    which would pair the old decision with a new artifact. identity_sha256
+    is not re-read: the row names no registry path, and the identity prepass
+    rewrites that registry on every run before the manifest is built."""
+    import hashlib
+    thesis_path = raw.get("thesis_path")
+    checks = []
+    if "artifact_sha256" in required:
+        checks.append(("thesis", thesis_path, raw.get("thesis_sha256")))
+    if "profile_sha256" in required:
+        checks.append(("profile",
+                       (Path(thesis_path).parent.joinpath(*_PROFILE_REL).as_posix()
+                        if isinstance(thesis_path, str) and thesis_path else None),
+                       raw.get("profile_sha256")))
+    if "market_snapshot_sha256" in required:
+        checks.append(("market snapshot", raw.get("market_path"),
+                       raw.get("market_snapshot_sha256")))
+    out = []
+    for label, path, want in checks:
+        if not isinstance(path, str) or not path:
+            out.append(f"bound {label} has no path in the manifest row")
+            continue
+        try:
+            got = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        except OSError as exc:
+            out.append(f"bound {label} {path} is missing or unreadable "
+                       f"({type(exc).__name__}) — the artifact the decision "
+                       f"was made against is gone")
+            continue
+        if got != want:
+            out.append(f"bound {label} {path} changed after the manifest was "
+                       f"built — the decision was made against other bytes")
+    return out

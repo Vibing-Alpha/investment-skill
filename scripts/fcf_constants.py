@@ -8,9 +8,10 @@ in a consumer would silently misclassify outputs.
 
 from typing import Final, FrozenSet
 
-# fcf_selection_reason enum — 9 values:
+# fcf_selection_reason enum — 11 values:
 #   6 state-machine terminal states,
-#   1 emit-phase failure (shares_unavailable),
+#   3 emit-phase failures (shares_unavailable, share_count_basis_unverified,
+#     split_history_unknown),
 #   2 data-integrity fail-closes (insufficient_quarters_for_aligned_window,
 #     cumulative_cash_flow_suspected).
 # FCF_SELECTION_REASONS below is the single source of truth; every consumer
@@ -26,6 +27,14 @@ FCF_SELECTION_REASON_BOTH_INVALID_NULL = "both_invalid_null"
 # couldn't divide by shares (balance sheet missing / outstanding_shares
 # non-positive). fcf_per_share=None in this case.
 FCF_SELECTION_REASON_SHARES_UNAVAILABLE = "shares_unavailable"
+# Emit-phase failures, share-basis gate (plan 2026-11-12, ISS-081): a valid
+# TTM exists and shares are positive, but a split is dated after the share
+# count (price is split-adjusted, the count may not be), or the split
+# history is missing / does not reach the share count's date. Values equal
+# scripts.corporate_actions.SHARE_BASIS_UNVERIFIED / SPLIT_HISTORY_UNKNOWN.
+# fcf_per_share=None in both cases.
+FCF_SELECTION_REASON_SHARE_BASIS_UNVERIFIED = "share_count_basis_unverified"
+FCF_SELECTION_REASON_SPLIT_HISTORY_UNKNOWN = "split_history_unknown"
 # Pre-aggregation failure (DL4): aligned_quarters could not build a
 # valid 4-quarter window (intersection_lt_4, non_consecutive,
 # unparseable_fiscal_period, missing_required_field,
@@ -54,6 +63,8 @@ FCF_SELECTION_REASONS: Final[FrozenSet[str]] = frozenset({
     FCF_SELECTION_REASON_BOTH_OPPOSITE_SIGN_NULL,
     FCF_SELECTION_REASON_BOTH_INVALID_NULL,
     FCF_SELECTION_REASON_SHARES_UNAVAILABLE,
+    FCF_SELECTION_REASON_SHARE_BASIS_UNVERIFIED,
+    FCF_SELECTION_REASON_SPLIT_HISTORY_UNKNOWN,
     FCF_SELECTION_REASON_INSUFFICIENT_QUARTERS,
     FCF_SELECTION_REASON_CUMULATIVE_CASH_FLOW,
 })

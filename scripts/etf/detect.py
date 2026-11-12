@@ -184,7 +184,8 @@ def registry_path(ticker: str, *, root: Path) -> Path:
     return Path(root) / "reports" / ticker / "instrument_type.json"
 
 
-def _read_cached(ticker: str, *, root: Path) -> Optional[str]:
+def _read_cached(ticker: str, *, root: Path,
+                 probe_symbol: Optional[str] = None) -> Optional[str]:
     """A.INSTRUMENT_REGISTRY.read.
 
     valid and age < C.REGISTRY_MAX_AGE_DAYS  -> authoritative
@@ -203,7 +204,17 @@ def _read_cached(ticker: str, *, root: Path) -> Optional[str]:
         return None
     if reg.ticker != ticker:
         return None
-    if reg.age_days(now=_now()) >= ETF_REGISTRY_MAX_AGE_DAYS:
+    # The verdict describes the symbol that was PROBED. A vendor alias
+    # changed since then means a different instrument may sit behind the
+    # ticker — re-probe rather than reuse (loop-20261111 ISS-037). The loader
+    # requires the field, so an entry that cannot name it never gets here.
+    if reg.probe_symbol != (probe_symbol or ticker):
+        return None
+    # A verdict dated in the future has a negative age, which is always
+    # "fresh" — so it would outlive its own date by 90 days (loop-20261111
+    # ISS-067). Not yet observed is not fresh: re-probe.
+    age = reg.age_days(now=_now())
+    if age < 0 or age >= ETF_REGISTRY_MAX_AGE_DAYS:
         return None
     for verdict in (reg.fmp_verdict, reg.yfinance_verdict):
         if isinstance(verdict, dict) and verdict.get("fake"):
@@ -211,7 +222,8 @@ def _read_cached(ticker: str, *, root: Path) -> Optional[str]:
     return reg.instrument_type
 
 
-def _write_registry(ticker: str, row: Mapping[str, Any], *, root: Path) -> Path:
+def _write_registry(ticker: str, row: Mapping[str, Any], *, root: Path,
+                    probe_symbol: Optional[str] = None) -> Path:
     path = registry_path(ticker, root=root)
     write_output({
         "ticker": ticker,
@@ -220,6 +232,7 @@ def _write_registry(ticker: str, row: Mapping[str, Any], *, root: Path) -> Path:
         "yfinance_verdict": row["source_verdicts"]["yfinance"],
         "resolved_at": row["resolved_at"],
         "output_version": REGISTRY_OUTPUT_VERSION,
+        "probe_symbol": probe_symbol or ticker,
     }, str(path))
     return path
 
@@ -241,7 +254,7 @@ def resolve_identity(ticker: str, *, root: Path | str = ".",
     probe_symbol = vendor_symbol or ticker
 
     if use_cache:
-        cached = _read_cached(ticker, root=root)
+        cached = _read_cached(ticker, root=root, probe_symbol=probe_symbol)
         if cached is not None:
             return {
                 "ticker": ticker,
@@ -269,13 +282,14 @@ def resolve_identity(ticker: str, *, root: Path | str = ".",
     if itype != "unknown":
         # Only a resolved verdict is worth caching. Persisting `unknown` would
         # turn a transient outage into 90 days of refusals.
-        _write_registry(ticker, row, root=root)
+        _write_registry(ticker, row, root=root, probe_symbol=probe_symbol)
     return row
 
 
 def resolve_batch(tickers, *, output_path: Path | str,
                   root: Path | str = ".",
-                  vendor_alias_map: Optional[Mapping[str, str]] = None) -> int:
+                  vendor_alias_map: Optional[Mapping[str, str]] = None,
+                  use_cache: bool = True) -> int:
     """A.IDENTITY_MAP — one atomic whole-map write.
 
     Batch contract: a per-ticker refusal is represented in the map, one failed
@@ -288,7 +302,8 @@ def resolve_batch(tickers, *, output_path: Path | str,
             continue
         t = t.strip()
         try:
-            rows[t] = resolve_identity(t, root=root, vendor_symbol=alias.get(t))
+            rows[t] = resolve_identity(t, root=root, vendor_symbol=alias.get(t),
+                                       use_cache=use_cache)
         except Exception as exc:  # noqa: BLE001 — contract: never abort the batch
             print(f"{_PREFIX}: {t} refused: {exc}", file=sys.stderr)
             rows[t] = {
@@ -391,8 +406,9 @@ def main(argv=None) -> int:
         if not names:
             print(f"{_PREFIX}: --tickers listed no ticker", file=sys.stderr)
             return 2
+        # --no-cache binds the batch too (loop-20261111 ISS-094).
         return resolve_batch(names, output_path=args.output, root=root,
-                             vendor_alias_map=aliases)
+                             vendor_alias_map=aliases, use_cache=not args.no_cache)
 
     ticker = args.ticker.strip()
     try:

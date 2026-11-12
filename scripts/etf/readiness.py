@@ -51,6 +51,28 @@ _RATE_FIELDS = ("fed_funds", "us_10y", "us_5y", "spread_10y_5y")
 
 # The indicator leaves, with the `ticker_indicators[T].` prefix stripped —
 # the rates members of the same tuple are checked by the rates legs.
+# Each required member is checked by the type the producer emits
+# (scripts/indicators.py via macro._compute_ticker_indicators): these are
+# strings, `bollinger.squeeze` is a bool, every other member is a finite
+# number. A generic scalar test let `rsi.rsi: true` or `"NaN"` read ready
+# (loop-20261111 ISS-054). Pinned to a real producer block by a test.
+_STR_MEMBERS = frozenset({"macd.crossover", "macd.hist_trend", "macd.zero_side",
+                          "bollinger.position", "rsi_divergence",
+                          "volume.obv_trend"})
+_BOOL_MEMBERS = frozenset({"bollinger.squeeze"})
+
+
+def _usable_member(dotted: str, value) -> bool:
+    if dotted in _STR_MEMBERS:
+        return isinstance(value, str) and bool(value.strip())
+    if dotted in _BOOL_MEMBERS:
+        return isinstance(value, bool)
+    return _finite(value)
+
+
+# The two tenors macro fetches (scripts/macro.py `("treasury", "10y" | "5y")`).
+_TREASURY_LEGS = ("10y", "5y")
+
 _INDICATOR_MEMBERS = tuple(
     f[len("ticker_indicators[T]."):]
     for f in REQUIRED_SNAPSHOT_FIELDS if f.startswith("ticker_indicators[T].")
@@ -65,8 +87,14 @@ class ReadinessResult:
 
 
 def _finite(value) -> bool:
-    return (isinstance(value, (int, float)) and not isinstance(value, bool)
-            and math.isfinite(value))
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        # An int beyond float range is not a reading; it used to crash the
+        # readiness check instead of refusing (loop-20261111 ISS-059).
+        return False
 
 
 def _get(mapping, *keys, default=None):
@@ -119,6 +147,10 @@ def analysis_readiness(snapshot: Mapping[str, Any], *, ticker: str,
                 if isinstance(price_status, dict) else None)
     if (status != "PASSED" or not _finite(price) or price <= 0
             or as_of is None
+            # A price dated AFTER the authoring date is not fresh — it is
+            # data the thesis could not have had; the session count of an
+            # inverted span is 0 and used to pass (loop-20261111 ISS-043).
+            or as_of > authoring_date
             or trading_days_between(as_of, authoring_date) > PRICE_MAX_AGE_SESSIONS
             or conflict is not False):
         # `conflict is not False`, not `if conflict`: an absent flag is an
@@ -173,6 +205,12 @@ def analysis_readiness(snapshot: Mapping[str, Any], *, ticker: str,
         st = _get(snapshot, "chart_statuses", "market", symbol)
         if not isinstance(st, dict) or st.get("status") != "PASSED":
             return refuse("D.READINESS.BENCHMARKS", "benchmark_unavailable")
+        # PASSED is not enough: a benchmark series ending before the anchor
+        # session gives a 63-session return over a different window from the
+        # fund's, and relative strength subtracts the two (loop-20261111
+        # ISS-038). macro states coverage for every index; absent = unknown.
+        if st.get("anchor_session_covered") is not True:
+            return refuse("D.READINESS.BENCHMARKS", "benchmark_unavailable")
     for key in _RS_KEYS:
         value = _member(block, key)
         if value is _ABSENT or value is None or value == "insufficient_data":
@@ -181,7 +219,10 @@ def analysis_readiness(snapshot: Mapping[str, Any], *, ticker: str,
     # --- D.READINESS.INDICATORS -------------------------------------------
     for dotted in _INDICATOR_MEMBERS:
         value = _member(block, dotted)
-        if value is _ABSENT or value is None or value == "insufficient_data":
+        # Typed per member (ISS-054): a container, a non-finite float, a bool
+        # or string where a number belongs is not a reading (ISS-049).
+        if (value is _ABSENT or value is None or value == "insufficient_data"
+                or not _usable_member(dotted, value)):
             return refuse("D.READINESS.INDICATORS", "indicators_unavailable")
 
     # --- D.READINESS.RATES_AVAILABLE --------------------------------------
@@ -205,14 +246,18 @@ def analysis_readiness(snapshot: Mapping[str, Any], *, ticker: str,
         rates_as_of = parse_canonical_iso_date(rates_status.get("as_of_date"))
         if rates_as_of is None:
             return refuse("D.READINESS.RATES_VINTAGE", "rates_stale")
-        if (authoring_date - rates_as_of).days > RATES_MAX_AGE_DAYS:
+        if (rates_as_of > authoring_date
+                or (authoring_date - rates_as_of).days > RATES_MAX_AGE_DAYS):
             return refuse("D.READINESS.RATES_VINTAGE", "rates_stale")
 
     # --- D.READINESS.TREASURY ---------------------------------------------
     treasury = _get(snapshot, "chart_statuses", "treasury")
     if not isinstance(treasury, dict) or not treasury:
         return refuse("D.READINESS.TREASURY", "treasury_unavailable")
-    for leg, st in treasury.items():
+    # Both tenors BY NAME: iterating whatever keys exist let a snapshot with
+    # one leg deleted read ready (loop-20261111 ISS-050).
+    for leg in _TREASURY_LEGS:
+        st = treasury.get(leg)
         if not isinstance(st, dict) or st.get("status") != "PASSED":
             return refuse("D.READINESS.TREASURY", "treasury_unavailable")
 

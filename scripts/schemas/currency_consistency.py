@@ -205,33 +205,20 @@ def detect_mixed_currency(income_statements: list[dict]) -> dict:
 # Self-validating repair (un-mix a foreign-issuer statement to clean USD)
 # ---------------------------------------------------------------------------
 
-# Fields FDS already converted to USD on mixed rows (left UNCHANGED by repair).
-# Empirically observed (MRAAY/Murata). The repair does NOT trust this set
-# blindly — it converts the native monetary whitelist below and then RE-VALIDATES
-# cross-currency accounting identities that span a USD-classified and a
-# native-classified field; a misclassification breaks an identity → fail-close.
-# KNOWN LIMITATION (net_income_non_controlling_interests): classified
-# already-USD from the original MRAAY observation, but NOK reports it in native
-# EUR (small round values, e.g. -1M..-6M). On NOK-shaped data the repair leaves
-# it unconverted, so that single field stays native post-repair. Materiality is
-# negligible (≤~5.7% of net_income, absolute ≤$6M, and NO downstream consumer
-# reads it — net_income itself is correctly USD). Reclassifying to native risks
-# double-converting issuers where FDS DID convert it (no data to disambiguate),
-# so it is intentionally left as-is pending an issuer with material native nci.
+# Fields already converted to USD on mixed rows (left UNCHANGED by repair).
+# The mix is created by the H-block (scripts.fetch._repair_financials_currency_marker
+# docstring), which converts exactly scripts.adr.correct.ADR_CORRECT_MONEY_FIELDS —
+# so that registry IS this set: one source (loop-20261111 ISS-075). A second,
+# hand-kept list once named interest_expense / current_debt / non_current_debt /
+# net_income_non_controlling_interests and two cash-flow lines as already USD;
+# real MRAAY (20260813 mixed vs 20260904 native, same periods) showed all six
+# still in JPY, so a "repaired" statement carried yen under a USD tag. The
+# repair still RE-VALIDATES cross-currency identities after converting; a
+# misclassification breaks one and fails closed.
+from scripts.adr.correct import ADR_CORRECT_MONEY_FIELDS as _H_BLOCK_FIELDS  # noqa: E402
+
 _CONVERTED_USD_FIELDS: dict[str, frozenset[str]] = {
-    "income_statements": frozenset({
-        "revenue", "operating_income", "net_income", "interest_expense",
-        "net_income_non_controlling_interests",
-    }),
-    "balance_sheets": frozenset({
-        "cash_and_equivalents", "current_debt", "non_current_debt",
-        "total_debt", "shareholders_equity",
-    }),
-    "cash_flows": frozenset({
-        "net_cash_flow_from_operations", "depreciation_and_amortization",
-        "capital_expenditure", "investment_acquisitions_and_disposals",
-        "issuance_or_repayment_of_debt_securities",
-    }),
+    fam: frozenset(fields) for fam, fields in _H_BLOCK_FIELDS
 }
 
 # Native (reporting-currency) monetary fields the repair divides by the per-row
@@ -251,6 +238,7 @@ _NATIVE_MONETARY_FIELDS: dict[str, frozenset[str]] = {
         "selling_general_and_administrative_expenses", "research_and_development",
         "ebit", "ebitda", "income_tax_expense", "net_income_common_stock",
         "net_income_discontinued_operations", "consolidated_income",
+        "interest_expense", "net_income_non_controlling_interests",
     }),
     "balance_sheets": frozenset({
         "total_assets", "current_assets", "current_investments", "inventory",
@@ -261,6 +249,7 @@ _NATIVE_MONETARY_FIELDS: dict[str, frozenset[str]] = {
         "deferred_revenue", "deposit_liabilities", "non_current_liabilities",
         "tax_liabilities", "retained_earnings",
         "accumulated_other_comprehensive_income",
+        "current_debt", "non_current_debt",
     }),
     "cash_flows": frozenset({
         "net_income", "share_based_compensation", "net_cash_flow_from_investing",
@@ -268,6 +257,8 @@ _NATIVE_MONETARY_FIELDS: dict[str, frozenset[str]] = {
         "net_cash_flow_from_financing", "issuance_or_purchase_of_equity_shares",
         "dividends_and_other_cash_distributions", "change_in_cash_and_equivalents",
         "effect_of_exchange_rate_changes", "free_cash_flow", "ending_cash_balance",
+        "investment_acquisitions_and_disposals",
+        "issuance_or_repayment_of_debt_securities",
     }),
 }
 

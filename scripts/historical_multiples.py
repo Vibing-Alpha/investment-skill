@@ -628,6 +628,27 @@ def compute_historical_multiples(
     # same horizon.
     valid_windows = valid_windows[-8:]
 
+    # Share-basis gate (plan 2026-11-12, loop-20261111 ISS-081). Price
+    # history is split-adjusted; the reported share count may not be. A split
+    # AFTER the newest quarter leaves every window on the old basis with no
+    # step for `_share_basis_break` to see (probe: P/E median 5.0 -> 2.5,
+    # status ok). Refuse rather than rescale — a restated feed would be
+    # adjusted twice. A missing split record is unknown, not "no split".
+    from scripts.corporate_actions import share_basis_verdict
+    _basis, _basis_detail = share_basis_verdict(
+        price_data.get("splits"),
+        max(w[3].report_period for w in valid_windows))
+    if _basis != "ok":
+        return emit_dl3c_root_marker({
+            "status": "error",
+            "failure_kind": _basis,
+            "error": _basis_detail,
+            "skipped_windows": skipped_serialized,
+            **cert_block_to_add,
+            **({"warnings": fx_warnings_to_propagate}
+               if fx_warnings_to_propagate else {}),
+        })
+
     # Track the latest aligned anchor BEFORE windows can be dropped to
     # skipped_windows during per-window processing. fresh-loop2-cycle2
     # C2B-HIGH-3: summary.current is taken from quarterly_data[-1],

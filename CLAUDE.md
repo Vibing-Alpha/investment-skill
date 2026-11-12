@@ -25,6 +25,11 @@ make setup                                      # or: python3 -m scripts.distrib
 Your `.env` / `strategy.yaml` / `portfolio-state.yaml` are personal and
 gitignored — never shared.
 
+Running unattended from a fresh throwaway clone (a cloud agent, CI) that is
+the only copy of your portfolio? Set `STOCK_V7_HOME=<absolute path of that
+clone>` instead of running setup's root confirmation; without it every run
+warns and `/portfolio` refuses.
+
 ## Commands
 
 | Command | What it does |
@@ -89,6 +94,19 @@ which your agent loads); they're worth knowing because they shape what you get:
   handled for non-USD ADRs (`.claude/rules/units.md`).
 - **Portfolio decisions respect hard limits** — position / sector / cash floors,
   fail-closed on missing data (`.claude/rules/portfolio-safety.md`).
+- **A stock split stops `/portfolio` until you sync** — after a split, copy the
+  adjusted share count, cost basis and working orders from your broker and mark
+  the holding `synced_as_of: <date>` (on or after the split day), e.g.
+  `SOXX: {shares: 120, cost_basis: 174.0, synced_as_of: 2026-11-06}`. A thesis
+  written on or before the split day cannot back an order on that ticker until
+  it is refreshed. `/monitor` hides the affected numbers and names the fix.
+- **A run that cannot finish is not patched by hand** — if an analysis step
+  fails (an agent cannot run, a login has expired), stop. Do not copy, rename
+  or hand-write artifacts into a run directory: the last completed run stays
+  the one every skill reads, and its date tells you how old it is. A copy
+  under the current date hides that age. For today's price against an
+  existing analysis, run `/monitor` or `/portfolio` — never hand-copy
+  fair-value fields into a new file.
 - **Language** — human-facing reports use `output_language` in `strategy.yaml`
   (any language, e.g. `zh-CN` / `en-US`); the JSON analysis is always English.
 

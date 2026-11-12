@@ -104,7 +104,7 @@ fi
 cd "$ROOT" 2>/dev/null || { echo "stock-v7: run the setup skill first" >&2; exit 1; }
 printf 'STOCK_V7_ROOT=%s\n' "$PWD"   # Step 0 EMITS the resolved abs root (post-cd $PWD) for the agent to capture
 PYBIN="$PWD/.venv/bin/python"; [ -x "$PYBIN" ] || PYBIN="$PWD/.venv/Scripts/python.exe"; [ -x "$PYBIN" ] || PYBIN=python3
-"$PYBIN" -m scripts.version_skew --expected-min "1.24.0" || true   # skew WARNING only (installed plugin vs clone) — never gates; placeholder baked to the release VERSION by the publish-time sync. Run this line VERBATIM — never substitute a version for the placeholder: unsubstituted it exits 0 silently, a guessed one prints a real-looking skew WARNING built from nothing, and the clone's OWN VERSION is the worst of the three — it compares equal by construction, so it exits 0 with no output and reads exactly like a clean check (feedback 2026-09-01)
+"$PYBIN" -m scripts.version_skew --expected-min "1.25.0" || true   # skew WARNING only (installed plugin vs clone) — never gates; placeholder baked to the release VERSION by the publish-time sync. Run this line VERBATIM — never substitute a version for the placeholder: unsubstituted it exits 0 silently, a guessed one prints a real-looking skew WARNING built from nothing, and the clone's OWN VERSION is the worst of the three — it compares equal by construction, so it exits 0 with no output and reads exactly like a clean check (feedback 2026-09-01)
 ```
 
 > **Single-writer note (concurrency probe 2026-08-03):** run dirs are
@@ -178,7 +178,8 @@ If any block in this step exits non-zero, **STOP** and surface the error. A fail
 ```bash
 cd "<captured-abs-ROOT>" || { echo "FATAL: cannot cd to the resolved repo root — it has moved or vanished. Do NOT continue from the current directory: if it happens to be another stock-v7 checkout, this run silently writes into the wrong repo." >&2; exit 1; }
 PYBIN="$PWD/.venv/bin/python"; [ -x "$PYBIN" ] || PYBIN="$PWD/.venv/Scripts/python.exe"; [ -x "$PYBIN" ] || PYBIN=python3
-"$PYBIN" -m scripts.compile_strategy --strategy strategy.yaml --output strategy.compiled.yaml
+"$PYBIN" -m scripts.compile_strategy --strategy strategy.yaml --output strategy.compiled.yaml \
+  || { echo "FATAL: strategy did not compile — the strategy.compiled.yaml on disk is a PREVIOUS policy (an approval you withdrew may still be in it). Fix strategy.yaml per the error above, then re-run." >&2; exit 1; }
 # Clear any same-day model artifact HERE, before the eligibility branch below —
 # that branch skips Step 4 entirely, so clearing at the top of Step 4 would
 # leave a stale `etf_model.json` for Step 5 to pass to the stamp and for Step
@@ -260,18 +261,26 @@ from scripts.delta.resolver import find_latest_prior
 run_dir = Path(r'<captured-REPORT_DIR>').name
 if not (len(run_dir) == 8 and run_dir.isdigit()):
     raise SystemExit('REPORT_DIR basename %r is not a YYYYMMDD run dir' % run_dir)
-d = find_latest_prior('<TICKER>', 'etf-thesis', exclude_date=run_dir)
-p = (Path(d) / 'etf_thesis.json') if d else None
+# A same-day RERUN: this run dir already holds the previous run's thesis,
+# which the stamp is about to replace — it IS the newest prior, and the one
+# whose exit conditions a refusing rerun must carry (held_exit_context).
+own = Path(r'<captured-REPORT_DIR>') / 'etf_thesis.json'
+if own.is_file() and own.stat().st_size > 0:
+    p = own
+else:
+    d = find_latest_prior('<TICKER>', 'etf-thesis', exclude_date=run_dir)
+    p = (Path(d) / 'etf_thesis.json') if d else None
 print(p.as_posix() if p and p.is_file() else 'none')
 ") || { echo "FATAL: prior-thesis lookup failed — see the error above. Do NOT continue with 'none': that would stamp this run as the fund's first analysis and drop every comparison against the prior thesis." >&2; exit 1; }
 # Say which prior this run is judged against — `none` here on a fund you
 # have analysed before is the visible symptom of a lost comparison.
 printf 'prior thesis: %s\n' "$PRIOR"
-MODEL_ARG=""
+# An array, expanded quoted: a repo path with a space must stay ONE argument.
+MODEL_ARG=()
 # `-s`, not `-f`: on a delete-restricted mount `clear_stale` leaves a ZERO-BYTE
 # file, and passing that to the stamp makes it die parsing an empty model
 # instead of writing the valid refusal.
-[ -s "<captured-REPORT_DIR>/data/etf_model.json" ] && MODEL_ARG="--model-json <captured-REPORT_DIR>/data/etf_model.json"
+[ -s "<captured-REPORT_DIR>/data/etf_model.json" ] && MODEL_ARG=(--model-json "<captured-REPORT_DIR>/data/etf_model.json")
 "$PYBIN" -m scripts.etf.stamp --ticker "<TICKER>" \
   --profile "<captured-REPORT_DIR>/data/etf_profile.json" \
   --market-snapshot "<captured-REPORT_DIR>/data/etf_market_snapshot.json" \
@@ -280,7 +289,7 @@ MODEL_ARG=""
   --authoring-date "$("$PYBIN" -c "from scripts.delta.calendar import today_et; print(today_et().isoformat())")" \
   --output-json "<captured-REPORT_DIR>/etf_thesis.json" \
   --output-markdown "<captured-REPORT_DIR>/etf_summary.md" \
-  $MODEL_ARG
+  ${MODEL_ARG[@]+"${MODEL_ARG[@]}"}
 ```
 
 Non-zero exit means the staged artifact failed validation and **nothing was

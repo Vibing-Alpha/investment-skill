@@ -282,6 +282,9 @@ def fetch_yahoo_quote(
         "range": range_param,
         "interval": interval,
         "includePrePost": "false",
+        # Split events ride on the same response (split-detection plan,
+        # Task 1); absent from the shape contract, so no caller breaks.
+        "events": "split",
     })
     url = f"{YAHOO_BASE_URL}/{safe_sym}?{query}"
     headers = {
@@ -524,6 +527,7 @@ def fetch_historical_prices(
     # raises → violates PARTIAL contract.
     result = {"daily": [], "weekly": [], "daily_count": 0, "weekly_count": 0}
     raw_daily_chart: Dict = {}
+    raw_weekly_split_chart: Dict = {}
     daily_error: Exception | None = None
     weekly_error: Exception | None = None
 
@@ -624,6 +628,11 @@ def fetch_historical_prices(
                 "; ".join(ohlcv_errs[:3]),
             )
         timestamps = weekly_chart.get("timestamp", [])
+        # A missing `events` key means "no split in range" (verified live
+        # 2026-11-12); copy it only when present so that stays true.
+        raw_weekly_split_chart = {"timestamp": list(timestamps or [])}
+        if "events" in weekly_chart:
+            raw_weekly_split_chart["events"] = weekly_chart["events"]
         indicators = weekly_chart.get("indicators", {})
         quotes = (indicators.get("quote") or [{}])[0]
         adj_block = (indicators.get("adjclose") or [{}])[0]
@@ -734,7 +743,10 @@ def fetch_historical_prices(
     result["weekly"].sort(key=lambda b: b["time"])
 
     sanitized_data = sanitize_dict_numerics(
-        {"result": result, "raw_daily_chart": raw_daily_chart},
+        {"result": result, "raw_daily_chart": raw_daily_chart,
+         # Split events + timestamps of the 2y weekly chart, for the
+         # split record's coverage (plan 2026-11-12, ISS-081).
+         "raw_weekly_split_chart": raw_weekly_split_chart},
         coerce_bool=False,  # keep any legitimate bool fields (none today)
     )
     # Tri-valued status dispatch via AdapterResult (v8 correction:

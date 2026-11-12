@@ -260,6 +260,22 @@ def list_results(path: Path, tool_filter: str | None = None) -> tuple[list[dict]
     return rows, bad
 
 
+def _exists_message(output: Path) -> str:
+    """One refusal for both entry points (pre-check and exclusive publish)."""
+    try:
+        empty = output.stat().st_size == 0
+    except OSError:
+        empty = False
+    if empty:
+        return (f"{output} already exists and is EMPTY — it may be a valid empty "
+                f"capture, another capture still being written, or a capture "
+                f"interrupted while claiming the name (filesystems without "
+                f"hardlinks claim it with an empty file first). It is not "
+                f"overwritten; retry with a new --output path, or delete it "
+                f"yourself once you know no capture is running")
+    return f"{output} already exists — refusing to overwrite an earlier capture"
+
+
 def extract(path: Path, tool_use_id: str, output: Path) -> dict:
     """Write one recorded result verbatim.
 
@@ -313,8 +329,7 @@ def extract(path: Path, tool_use_id: str, output: Path) -> dict:
     # never in doubt.
     body = next(iter(bodies))
     if output.exists():
-        raise TranscriptRefusal(
-            f"{output} already exists — refusing to overwrite an earlier capture")
+        raise TranscriptRefusal(_exists_message(output))
     try:
         data = body.encode("utf-8")
     except UnicodeEncodeError as exc:
@@ -324,7 +339,16 @@ def extract(path: Path, tool_use_id: str, output: Path) -> dict:
             f"the recorded body is not encodable as UTF-8 ({exc}); it cannot "
             f"be written faithfully") from exc
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_bytes(data)
+    # Staged + exclusive publish (the archive's own writer): an interrupted
+    # write used to leave a PARTIAL file at the final name, which the
+    # exists() refusal above then blocked every retry on (loop-20261111
+    # ISS-079). With hardlinks nothing incomplete is published; without them
+    # (Cowork mounts, exFAT) the name is first claimed by an EMPTY file, so a
+    # kill in that window leaves an empty output — which _exists_message
+    # names as possibly interrupted, with the way to retry.
+    from scripts.track_record.archive import write_bytes_new
+    if not write_bytes_new(output, data):
+        raise TranscriptRefusal(_exists_message(output))
     # Read the bytes BACK and compare them. The earlier version described this
     # but called `stat()`, so same-length corruption passed the check that was
     # the module's whole fidelity claim.

@@ -157,12 +157,23 @@ def assert_portfolio_state_ok(root: Path) -> None:
     # positions yet) is a legitimate /monitor state, and every reader treats
     # None as empty. A fully ABSENT key stays rejected: that file is not
     # shaped like a portfolio state at all.
-    holdings_ok = ("holdings" in pstate and holdings is None) or isinstance(holdings, dict) and all(
-        isinstance(k, str) and k.strip() and (
+    def _holding_ok(k, v):
+        return isinstance(k, str) and k.strip() and (
             (isinstance(v, dict) and _is_pos_num(v.get("shares")))
             or _is_pos_num(v)   # int-shorthand `NVDA: 100` — every reader supports it (fix-batch review MED-3)
         )
-        for k, v in holdings.items())
+    holdings_ok = ("holdings" in pstate and holdings is None) or isinstance(holdings, dict) and all(
+        _holding_ok(k, v) for k, v in holdings.items())
+    if isinstance(holdings, dict) and not holdings_ok:
+        # Name the entry and the remedy (feedback 2026-11-11 #7): the generic
+        # message below lists every rule of the file, and an unattended agent
+        # read a 0-share row as a nuisance and carried on to the validator.
+        bad = [repr(k) for k, v in holdings.items() if not _holding_ok(k, v)]
+        raise ConfigError(
+            f"portfolio-state.yaml holdings entry/entries {', '.join(bad)} have no positive "
+            "`shares` — a closed position is an ABSENT entry, so delete the entry (0 shares is "
+            "not a holding); otherwise set `shares` to the positive count actually held. "
+            "Do NOT continue the run: every downstream check reads this file")
     watchlist = pstate.get("watchlist")
     watchlist_ok = watchlist is None or (isinstance(watchlist, list)
                                          and all(isinstance(t, str) and t.strip() for t in watchlist))
@@ -270,7 +281,10 @@ def _single_root_guard(root: Path, *, portfolio: bool) -> int:
     if rr.root_source(home_file=rr.HOME_FILE) == "absent":
         if _is_cowork_root(root):
             return 0    # Cowork: prelude single-mount fail-closed established the root; no marker to require
-        return _graded("no confirmed single-root — run /stock-v7-setup")
+        return _graded(
+            "no confirmed single-root — run /stock-v7-setup (or, for a lone "
+            "throwaway checkout that is the only copy of your portfolio, e.g. "
+            f"a cloud agent's fresh clone: STOCK_V7_HOME={Path(root).resolve().as_posix()})")
     try:
         canonical = rr.resolve_root(home_file=rr.HOME_FILE)
     except ValueError as e:

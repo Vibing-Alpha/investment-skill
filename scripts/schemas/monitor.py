@@ -108,8 +108,9 @@ _PROBE_ARTIFACT = "monitor_probe.json"
 # `identity_unavailable` is a fact about the RUN, not the ticker: the router
 # must be able to say "nothing here classified this instrument" rather than
 # silently treating an unclassifiable ticker as an ordinary stock.
+# `corporate_action` carries the split verdict (scripts/corporate_actions.py).
 _EVIDENCE_KINDS = {"condition", "news", "catalyst", "staleness",
-                   "identity_unavailable"}
+                   "identity_unavailable", "corporate_action"}
 
 
 @dataclass(frozen=True)

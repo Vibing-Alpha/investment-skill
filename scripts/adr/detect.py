@@ -515,6 +515,17 @@ def detect_growth_stock_mode(metrics_data: Dict, financials_data: Dict, *, ticke
         "error": None,
     }
 
+    # Statements the currency repair could not un-mix give currency-MIXED
+    # ratios (USD cash over JPY assets read 0.0033 for a true 0.4887): no
+    # verdict is better than a wrong one (loop-20261111 ISS-076). Checked
+    # here, not in the fetch wrapper, so the CLI and direct callers inherit it.
+    _cc = financials_data.get("currency_consistency") if isinstance(financials_data, dict) else None
+    if isinstance(_cc, dict) and _cc.get("status") == "mixed_unrepairable":
+        result["status"] = "FAILED"
+        result["error"] = "financials_currency_mixed: statements are currency-mixed and could not be repaired"
+        result["error_type"] = "CurrencyMixed"
+        return result
+
     try:
         # 1. Negative net income (TTM < 0)
         income_statements = [

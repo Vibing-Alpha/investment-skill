@@ -1306,6 +1306,11 @@ def ensure_pinned(reports_root, quarter: str, fetch=None, required=()) -> Path |
     target = quarter_dir / "SPY.csv"
 
     if target.exists():
+        # A 0-byte pin (the no-hardlink publish's claim left by a crash) is
+        # still "pinned": the report refuses and names the file to delete
+        # (track-record SKILL.md). Auto-clearing it here raced a concurrent
+        # writer and could delete a complete pin — rolled back, deferred
+        # (loop-20261111 ISS-023).
         return target
 
     fetch_fn = fetch if fetch is not None else (lambda: _fetch_spy_from_yfinance(quarter))

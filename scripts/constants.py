@@ -89,8 +89,13 @@ WARNING_PRICE_AGE_DAYS = 7   # 2..7 days triggers WARNING; >7 days FAILED
 CRITICAL_PRICE_AGE_DAYS = 365
 MAX_52WEEK_DEVIATION = 0.20
 MAX_FINANCIAL_AGE_DAYS = 120
-EPS_TTM_DEVIATION_THRESHOLD = 0.02
-EPS_PE_PRICE_DEVIATION_THRESHOLD = 0.01
+# Sized to the defect class the EPS check exists for — a mis-scale (2x, 4x,
+# an ADR ratio, a split mixing share bases) — at the same 20% factor as
+# historical_multiples._SHARE_BASIS_BREAK_FACTOR. At 2% / 1% it fired on 32
+# of 57 local runs (basic-vs-diluted, day-to-day price drift) and turned each
+# fetch PARTIAL; every >=30% case (13) is still caught (feedback 2026-11-11 #13).
+EPS_TTM_DEVIATION_THRESHOLD = 0.20
+EPS_PE_PRICE_DEVIATION_THRESHOLD = 0.20
 
 # ---------------------------------------------------------------------------
 # Static ADR classification fallback table

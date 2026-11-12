@@ -292,6 +292,12 @@ figure you computed is `[Calc:]` with the formula shown. In addition:
 - ADR currency mix: if `02_financial_data.json` carries a `currency_consistency`
   block with `status: "mixed_unrepairable"`, treat statement-derived figures as
   suspect — some fields are FX-converted to USD while others stay native, so any
-  ratio mixing the two is wrong by the FX factor. Use the USD-clean fields
-  (`revenue`, `net_income`) for trajectory and cite filings / WebSearch for the rest.
+  ratio mixing the two is wrong by the FX factor. No field is safe by name —
+  `net_income` is one the converter is known to mis-scale. Even a single
+  field's YoY/QoQ direction is NOT currency-invariant on these rows: one
+  field's currency basis can change between quarters (a native-scale quarter
+  beside USD-scale ones reads as a collapse or a recovery). Corroborate any
+  load-bearing trajectory against a company-reported period or annual total,
+  and mark it `unknown` when no comparable total exists; cite filings /
+  WebSearch for the rest and state the limitation.
 - Do not assess valuation (P/E, target price, etc.) — that is not this dimension's job

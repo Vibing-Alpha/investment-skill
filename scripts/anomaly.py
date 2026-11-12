@@ -126,6 +126,26 @@ _NOTE = (
 )
 
 
+# A quarter apart / a year apart, by report_period date: 52/53-week fiscal
+# calendars move quarter-ends by days, a MISSING quarter moves them by ~91.
+_ADJACENT_QUARTER_DAYS = (60, 120)
+_YEAR_APART_DAYS = (330, 400)
+
+
+def _gap_days(a: Dict, b: Dict) -> Optional[int]:
+    import datetime as _dt
+    try:
+        da = _dt.date.fromisoformat(str(a.get("report_period"))[:10])
+        db = _dt.date.fromisoformat(str(b.get("report_period"))[:10])
+    except ValueError:  # fail-open-ok: an unreadable date makes the pair non-adjacent (no growth computed)
+        return None
+    return (db - da).days
+
+
+def _within(days: Optional[int], bounds) -> bool:
+    return days is not None and bounds[0] <= days <= bounds[1]
+
+
 def detect_anomalous_quarters(
     income_statements: List[Dict],
     earnings_data: Optional[Dict] = None,
@@ -183,6 +203,11 @@ def detect_anomalous_quarters(
     flags: List[Dict] = []
     for i in range(1, len(rows)):
         prev, cur = rows[i - 1], rows[i]
+        # Rows are compared by DATE, not position: with a quarter missing,
+        # the previous row is two quarters back and is no QoQ base
+        # (loop-20261111 ISS-031). No flag is raised across such a gap.
+        if not _within(_gap_days(prev, cur), _ADJACENT_QUARTER_DAYS):
+            continue
         prev_rev, cur_rev = _num(prev.get("revenue")), _num(cur.get("revenue"))
         # Require a POSITIVE prior base; a drop INTO negative (cur_rev < 0) is
         # still computed and flagged as extreme.
@@ -203,8 +228,10 @@ def detect_anomalous_quarters(
         period = str(cur.get("report_period"))
 
         yoy_pct: Optional[float] = None
-        if i >= 4:
-            yoy_prev = _num(rows[i - 4].get("revenue"))
+        year_ago = [r for r in rows[:i]
+                    if _within(_gap_days(r, cur), _YEAR_APART_DAYS)]
+        if year_ago:
+            yoy_prev = _num(year_ago[-1].get("revenue"))
             if yoy_prev is not None and yoy_prev > 0 and cur_rev is not None:
                 yoy_pct = (cur_rev - yoy_prev) / yoy_prev * 100.0
 

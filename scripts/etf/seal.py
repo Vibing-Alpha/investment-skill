@@ -64,12 +64,11 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     from scripts.schemas.decision_seal import validate_decision_seal
-    from scripts.schemas.etf_manifest import load_etf_manifest
+    from scripts.schemas.etf_manifest import load_etf_manifest_with_sha256
 
     manifest_path = Path(args.manifest)
     try:
-        manifest = load_etf_manifest(manifest_path)
-        manifest_sha = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+        manifest, manifest_sha = load_etf_manifest_with_sha256(manifest_path)
     except (OSError, ValueError) as exc:
         print(f"{_PREFIX}: cannot read --manifest {args.manifest}: {exc}",
               file=sys.stderr)

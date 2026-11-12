@@ -31,6 +31,10 @@ repo in your agent and try `/score-business AAPL`.
 > automatically (`.claude/skills/` for Claude Code / Cowork; `.agents/skills/` +
 > `AGENTS.md` for Codex / Cursor / OpenCode) — no extra setup.
 
+Running unattended from a fresh throwaway clone (a cloud agent, CI) that is the
+only copy of your portfolio? Set `STOCK_V7_HOME=<absolute path of that clone>`;
+without it every run warns and `/portfolio` refuses.
+
 ### Cowork (plugin install)
 
 Cowork installs through a GUI, but **expect MORE setup steps than the CLI
@@ -137,6 +141,9 @@ make setup                                       # 引导式首次设置
 > **务必在仓库根目录启动 agent** —— skill 用的是仓库相对路径,全局安装无法工作。每种
 > agent 会自动读取各自的 skill 布局(Claude Code / Cowork 读 `.claude/skills/`;
 > Codex / Cursor / OpenCode 读 `.agents/skills/` + `AGENTS.md`)—— 无需额外设置。
+
+无人值守、每次都用一份新克隆运行(云端代理、CI),且这份克隆是你唯一的持仓副本?
+设置 `STOCK_V7_HOME=<这份克隆的绝对路径>`;不设置时每次运行都会警告,`/portfolio` 会拒绝运行。
 
 ### Cowork(插件安装)
 

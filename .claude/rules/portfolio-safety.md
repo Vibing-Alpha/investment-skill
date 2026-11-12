@@ -41,6 +41,10 @@ resolution or the compile step (`scripts/compile_strategy.py`, invoked by
   invalid orders; tuple contract preserved for stress tests
 - **Audit stage**: `scripts/audit_fail_open.py` pattern F catches raw-
   percent literals like `max_single_position = 35`
+- **Split stage**: `scripts/corporate_actions.check_splits` — a split since
+  the last sync blocks the run until `synced_as_of >= split day`; a pre-split
+  thesis blocks orders and exposure changes on that ticker. Called by the
+  Step 4 early stop, `validate` and `portfolio_log`
 - **Log stage**: `scripts/portfolio_log.py` verifies `source_hash` via the
   shared `schemas.strategy.canonical_policy_hash` — covering `principles` +
   `principle_notes` + `risk` — before writing any decision log

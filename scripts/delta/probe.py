@@ -123,17 +123,15 @@ def decide_bq_tier(inputs: BQTierInputs) -> str:
     # full tier
     if inputs.new_financial_period:
         return "full"
-    # INVARIANT (since the 779bd492 source-drift fix): as built by
-    # build_bq_tier_inputs, `new_earnings_release` implies `new_financial_period`
-    # — the source-drift guard suppresses it whenever the source-stable 02 income
-    # quarter-end is present-and-unchanged, so it can only stay True when 02 also
-    # advanced (and then the branch above already returned "full"). This branch is
-    # therefore redundant-as-sole-trigger for built inputs; it is kept for the
-    # typed-dataclass contract + direct unit tests. Do NOT "restore" 07 as an
-    # independent new-quarter signal: 07_earnings.report_period is NOT
-    # source-stable (FDS quarter-end vs FMP announcement date) and a cross-run
-    # change can be pure representation drift. 02 is authoritative for quarter
-    # identity. (Enforced by test_bq_tier_inputs_earnings_source_drift_suppressed.)
+    # As built by build_bq_tier_inputs, `new_earnings_release` stays True with
+    # 02 unchanged in ONE case only: 07 changed and sits a whole quarter past
+    # 02's latest statement period (STATEMENTS_LAG_DAYS) — the statements API
+    # lags a reported quarter (feedback 2026-11-11 #1). Otherwise the
+    # source-drift guard suppresses it: 07_earnings.report_period is NOT
+    # source-stable (FDS quarter-end vs FMP announcement date, 22-46 days
+    # apart for one quarter), so do not widen 07 into a general new-quarter
+    # signal. (Enforced by test_bq_tier_inputs_earnings_source_drift_suppressed
+    # and test_bq_tier_inputs_statements_lagging_a_reported_quarter_forces_full.)
     if inputs.new_earnings_release:
         return "full"
     if inputs.days_since_last_full >= FULL_TIER_DAYS_CEILING:
@@ -268,8 +266,10 @@ def read_prior_events_run_date(prior_events_json: "_Path") -> Optional[str]:
     """
     try:
         doc = json.loads(prior_events_json.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+    except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError, OSError):  # ISS-096
         return None
+    if not isinstance(doc, dict):
+        return None  # parseable but not an events document (loop-20261111 ISS-008)
 
     meta = doc.get("meta", {})
     if not isinstance(meta, dict):
@@ -311,7 +311,7 @@ def _safe_normalize_to_et_date(s) -> Optional[str]:
         if dt.tzinfo is None:
             return None
         return dt.astimezone(_ET).date().isoformat()
-    except ValueError:  # fail-open-ok: non-ISO-8601 string → None per docstring contract
+    except (ValueError, OverflowError):  # fail-open-ok: non-ISO-8601 or unrepresentable in ET (0001-01-01T00:00Z) → None per docstring contract
         return None
 
 

@@ -884,6 +884,11 @@ def _resolve_cik(ticker: str) -> Tuple[str, Optional[AdapterError]]:
     # decision-check, so concurrent first misses all hit `not loaded`
     # before any of them set the leadership sentinel.
     is_leader = False
+    # Set once THIS call has handed leadership back. The `finally` below
+    # releases only when it has not: once released, the flag may already
+    # belong to the NEXT leader, and clearing it let a third caller start
+    # a second concurrent download (loop-20261111 ISS-027).
+    released = False
     with _cik_cache_cv:
         # Wait while another thread is actively loading. After it
         # signals completion, fall through to re-check the cache.
@@ -937,6 +942,7 @@ def _resolve_cik(ticker: str) -> Tuple[str, Optional[AdapterError]]:
             # loading" → become next leader).
             with _cik_cache_cv:
                 _cik_cache_loading = False
+                released = True
                 _cik_cache_cv.notify_all()
             return "", AdapterError(
                 code=ErrorCode.SHAPE_MISMATCH,
@@ -954,6 +960,7 @@ def _resolve_cik(ticker: str) -> Tuple[str, Optional[AdapterError]]:
             _cik_cache_loaded = True
             # ISS-199 (Loop28): release leader status + wake all waiters.
             _cik_cache_loading = False
+            released = True
             _cik_cache_cv.notify_all()
     except Exception as exc:
         # ISS-143 (Loop14): map exception to typed AdapterError so caller
@@ -968,6 +975,7 @@ def _resolve_cik(ticker: str) -> Tuple[str, Optional[AdapterError]]:
         ar = adapter_error_from_exception(exc, source=src)
         with _cik_cache_cv:
             _cik_cache_loading = False
+            released = True
             _cik_cache_cv.notify_all()
         return "", ar.error
     finally:
@@ -979,7 +987,7 @@ def _resolve_cik(ticker: str) -> Tuple[str, Optional[AdapterError]]:
         # subsequent caller blocks indefinitely waiting for the
         # never-arriving notify. Idempotent — safe to also clear when
         # a normal-exit branch already cleared.
-        if is_leader:
+        if is_leader and not released:
             with _cik_cache_cv:
                 if _cik_cache_loading:
                     _cik_cache_loading = False

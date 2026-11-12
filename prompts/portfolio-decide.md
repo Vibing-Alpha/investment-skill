@@ -469,9 +469,13 @@ and non-empty — or carries one of the corrupt-record shapes from the
 `bq_analysis.json` rules above (the key missing beside a non-null
 `validation_status`, the skip-stale `null`, or a `thesis_source_degraded`
 note), in which case name `degradation record unreadable` (or the note's
-categories) as the category. It is not a general-purpose "I have doubts"
-escape hatch; if you cannot name the missing categories (or the corrupt
-record), it does not apply.
+categories) as the category — or the ticker is listed in the split check's
+`pre_split_thesis` (`.split_check.json`), in which case name `pre-split
+thesis` and the entry's `reason` as the category: its stored levels cannot
+support the add, reduce or exit this would otherwise be. It is not a
+general-purpose "I have doubts" escape hatch; if you cannot name the missing
+categories (or the corrupt record, or the split-check entry), it does not
+apply.
 
 `funding_or_priority` means the trigger clears but nothing sanctioned pays for
 it: the cash above any `min_cash` floor plus this set's proposed sell proceeds

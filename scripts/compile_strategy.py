@@ -156,6 +156,11 @@ _DuplicateKeyLoader.add_constructor(
     lambda loader, node: _no_duplicate_keys(loader, node))
 
 
+# Where an annotation CAN go (feedback 2026-11-11 #21): both are ignored by
+# the compiler, so the strict blocks below stay strict.
+_NOTE_HINT = "use a YAML comment (`# ...`) or a top-level `notes:` key"
+
+
 class _Invalid(Exception):
     """Configuration the operator must fix; never routed to the fallback."""
 
@@ -186,7 +191,7 @@ def _project_risk(raw) -> dict:
             f"unknown key(s) inside `risk:`: {unknown}. Known keys: "
             f"{list(_KNOWN_RISK_KEYS)}. An unrecognised key is dropped from "
             f"the projection, so the constraint you intended would never "
-            f"bind{hint}."
+            f"bind{hint}. To annotate, {_NOTE_HINT}."
         )
 
     # `max_sector` is a schema-known key whose enforcement does NOT exist:
@@ -291,7 +296,7 @@ def _check_etf_policy(raw):
         raise _Invalid(
             f"`etf_policy:` has unknown key(s): {unknown}. Known keys: "
             f"{sorted(_KNOWN_ETF_POLICY_KEYS)}. A typo here compiles to an "
-            f"authorization the owner did not write.")
+            f"authorization the owner did not write. To annotate, {_NOTE_HINT}.")
 
     version = raw.get("version")
     if isinstance(version, bool) or not isinstance(version, int):

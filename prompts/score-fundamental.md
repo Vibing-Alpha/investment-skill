@@ -24,6 +24,11 @@ Before scoring, understand WHERE the money comes from. This frames everything el
 
 Analyze along three axes:
 - **Business segments**: What products/services generate revenue? What % each?
+  Read each `segmented_revenues` row's `period` and `report_period` before
+  using it: the primary source returns annual rows only (the last 10-K's
+  split), the fallback can return quarterly ones. When the latest 10-Q revenue
+  notes (`05_filing_10q_revenue_notes.md`) name different segments, use the
+  newer disclosure by date and say which one you used.
 - **End markets**: Who are the customers? (enterprise, consumer, government, etc.)
 - **Geography**: Revenue split by region. Concentration risk?
 
@@ -168,26 +173,21 @@ If the company is an ADR (American Depositary Receipt):
   basis in evidence.
 - **`status: "mixed_unrepairable"` — DO NOT compute ratios from the rows.**
   This is a trap. On this path the statement rows are left PARTIALLY
-  converted: a subset (commonly the valuation master set) was converted to USD.
-  ⚠️ The per-field split below is **empirically derived (MRAAY/Murata),
-  NOT guaranteed per issuer** — FDS converts a different subset for some
-  issuers (observed counter-example — KYOCY/Kyocera left `interest_expense`,
-  `current_debt` and `non_current_debt` in JPY while converting `total_debt`,
-  contradicting the list below). So before treating ANY field as already-USD,
-  VERIFY it by magnitude against `currency_consistency.detector.implied_fx`:
+  converted: only the valuation correction's own field set was converted to
+  USD (`scripts/adr/correct.py` `ADR_CORRECT_MONEY_FIELDS`; MRAAY and KYOCY
+  both match it — `interest_expense`, `current_debt` and `non_current_debt`
+  stay native). Before treating ANY field as already-USD, still VERIFY it by
+  magnitude against `currency_consistency.detector.implied_fx`:
   a native field (e.g. JPY at ~150/USD) is ~10²–10³× its USD value, so a
   `revenue` near a few billion sitting beside a `cost_of_revenue` in the
   hundreds of billions means cost_of_revenue is still native. Trust the
-  magnitude check over the list when they disagree. The common-case set is,
+  magnitude check over the list when they disagree. The converted set is,
   per statement family:
-  - **income statement**: `revenue`, `operating_income`, `net_income`,
-    `interest_expense`, `net_income_non_controlling_interests`
-  - **balance sheet**: `cash_and_equivalents`, `total_debt`, `current_debt`,
-    `non_current_debt`, `shareholders_equity`
+  - **income statement**: `revenue` (and its `total_revenue` alias),
+    `operating_income`, `net_income`
+  - **balance sheet**: `cash_and_equivalents`, `total_debt`, `shareholders_equity`
   - **cash-flow statement**: `net_cash_flow_from_operations`,
-    `depreciation_and_amortization`, `capital_expenditure`,
-    `investment_acquisitions_and_disposals`,
-    `issuance_or_repayment_of_debt_securities`
+    `depreciation_and_amortization`, `capital_expenditure`
 
   EVERY other money field stays in the native currency — including
   `cost_of_revenue`, `gross_profit`, `ebit`, `ebitda`, `income_tax_expense`,
@@ -213,10 +213,13 @@ If the company is an ADR (American Depositary Receipt):
   `currency_consistency.detector.implied_fx` (the native-per-USD rate — same
   approach as the industry dimension) and tag the explicit direction, e.g.
   `[Calc: native_field ÷ implied_fx → USD]` or
-  `[Calc: usd_field × implied_fx → native]`. Use the raw rows directly only
-  for currency-INVARIANT signals (YoY/QoQ growth direction of a single field,
-  sign, magnitude bands) and flag the limitation in `red_flags` +
-  `data_quality_caveats`. See `currency_consistency.partial_conversion_warning`
+  `[Calc: usd_field × implied_fx → native]`. Even a single field's YoY/QoQ
+  direction is NOT currency-invariant on these rows: one field's currency
+  basis can change between quarters (a native-scale quarter beside USD-scale
+  ones reads as a collapse or a recovery). Corroborate any load-bearing
+  trajectory against a company-reported period or annual total, and mark it
+  `unknown` when no comparable total exists; flag the limitation in
+  `red_flags` + `data_quality_caveats`. See `currency_consistency.partial_conversion_warning`
   in the artifact.
 
 ### Impossible debt — sanity-check before using leverage

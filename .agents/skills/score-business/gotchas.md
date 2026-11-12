@@ -122,14 +122,14 @@ occurrence appears — then the right observation point is immediately before
 mutation in `scripts/fx_apply.py` (raw values still present, per-period FX known),
 emitting to a NEW artifact field, **not** overloaded into `anomalous_quarters`.
 
-**⚠️ OPEN HOLE — not yet fixed.** `prompts/score-fundamental.md` §ADR Stock
-Handling still permits using "YoY/QoQ growth direction of a single field" as a
-currency-INVARIANT signal on `mixed_unrepairable` rows. MRAAY falsifies that: a
-single field's currency basis CAN change between quarters. That sentence is what
-licensed the bad claim. Until it is corrected, an agent hitting
-`mixed_unrepairable` must not treat a same-field trajectory as safe — corroborate
-any load-bearing series against a company-reported period/annual total, and mark it
-`unknown` if no comparable corroboration exists.
+**Closed (loop-20261111 ISS-042 / ISS-044).** `prompts/score-fundamental.md`
+§ADR Stock Handling used to permit "YoY/QoQ growth direction of a single field"
+as a currency-INVARIANT signal on `mixed_unrepairable` rows, and
+`prompts/score-forward.md` called `revenue` / `net_income` "USD-clean" for
+trajectory; MRAAY falsified both (a single field's currency basis CAN change
+between quarters, and `net_income` was the field shrunk by 148.595). Both
+prompts — separate agents — now carry the same rule: corroborate against a
+company-reported period/annual total, or `unknown`.
 
 **Also stale (documentation drift, harmless but misleading):** `.claude/rules/scripts-contracts.md`,
 `rules/units.md` and `scripts/fetch.py` comments describe a "12-field master set";
@@ -386,16 +386,20 @@ human-facing audit trail.
 
 - `fcf_source`: which TTM path was used — `"api_fcf"` |
   `"ocf_minus_capex"` | `null`. Null means no valid TTM was computable.
-- `fcf_selection_reason`: one of 9 string enums — the closed vocabulary is
+- `fcf_selection_reason`: one of 11 string enums — the closed vocabulary is
   `FCF_SELECTION_REASONS` in `scripts/fcf_constants.py`, which is the single
   source of truth; this list must be updated in the same commit as that one
   (`.claude/rules/producer-consumer.md` §2).
   State-machine terminal states (6): `low_divergence_default`,
   `single_path_only`, `ni_sign_anchor`, `fallback_min_abs`,
   `both_opposite_sign_null`, `both_invalid_null`.
-  Emit-phase failure (1): `shares_unavailable` — the state machine picked a
+  Emit-phase failures (3): `shares_unavailable` — the state machine picked a
   valid TTM but Stage 4 couldn't divide by shares (balance sheet missing or
-  outstanding_shares non-positive).
+  outstanding_shares non-positive); `share_count_basis_unverified` — a split
+  is dated after the share count, so price (split-adjusted) and the reported
+  count may be on different bases; `split_history_unknown` — the split record
+  in `01_price_data.json` is missing or does not reach the share count's date.
+  All three emit `fcf_per_share: null`.
   Pre/post-aggregation data-integrity failures (2):
   `insufficient_quarters_for_aligned_window` — the DL4 gate could not build
   4 consecutive cross-statement-aligned quarters; and

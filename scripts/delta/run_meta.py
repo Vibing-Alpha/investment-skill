@@ -116,6 +116,10 @@ class RunMeta:
     def load(cls, path: Path) -> "RunMeta":
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
+        if not isinstance(data, dict):
+            # Parseable but not a record ([] / null / 42): unreadable, which
+            # load_or_none turns into "no prior" (loop-20261111 ISS-024).
+            raise ValueError(f"{path}: run_meta is {type(data).__name__}, not an object")
         bq = BQSection(**data["bq"]) if data.get("bq") else None
         thesis = ThesisSection(**data["thesis"]) if data.get("thesis") else None
         industry = IndustrySection(**data["industry"]) if data.get("industry") else None
@@ -183,7 +187,7 @@ def _load_preserving(meta_path: Path, ticker: str) -> RunMeta:
             file=sys.stderr,
         )
         parked = {
-            k: _raw[k] for k in ("bq", "thesis", "industry")
+            k: _raw[k] for k in ("bq", "thesis", "industry", "etf")
             if isinstance(_raw.get(k), dict)
         }
         if parked:
@@ -192,6 +196,34 @@ def _load_preserving(meta_path: Path, ticker: str) -> RunMeta:
         if isinstance(_raw.get("warnings"), list):
             rm.warnings = [w for w in _raw["warnings"] if isinstance(w, str)]
     return rm
+
+
+# One run is minutes to a couple of hours; a day is already implausible.
+_MAX_DURATION_S = 86_400
+_MAX_TOKENS = 1_000_000_000
+
+
+def _sanitize_cost(cost):
+    """Null a cost value that cannot be true, with a warning on stderr.
+
+    `tokens` / `duration_s` are typed in by the orchestrating agent — nothing
+    in the pipeline measures them — and one run recorded a `duration_s` of
+    31,537,604 (~365 days; feedback 2026-11-11 #20). A null says "not
+    measured"; a wrong number says something that is not so."""
+    if not isinstance(cost, dict):
+        print(f"run_meta: WARNING — cost is not an object ({cost!r}); recorded as empty",
+              file=sys.stderr)
+        return {}
+    out = dict(cost)
+    for key, ceiling in (("tokens", _MAX_TOKENS), ("duration_s", _MAX_DURATION_S)):
+        v = out.get(key)
+        if v is None:
+            continue
+        if type(v) not in (int, float) or v != v or not (0 <= v <= ceiling):
+            print(f"run_meta: WARNING — cost.{key}={v!r} is outside [0, {ceiling}]; "
+                  "recorded as null (not measured)", file=sys.stderr)
+            out[key] = None
+    return out
 
 
 def _cli():
@@ -351,7 +383,7 @@ def _cli():
 
     cost = {}
     if args.cost_json and Path(args.cost_json).exists():
-        cost = json.loads(Path(args.cost_json).read_text(encoding="utf-8"))
+        cost = _sanitize_cost(json.loads(Path(args.cost_json).read_text(encoding="utf-8")))
 
     agents_run = [a for a in args.agents_run.split(",") if a]
     data_fetched = [c for c in args.data_fetched.split(",") if c]

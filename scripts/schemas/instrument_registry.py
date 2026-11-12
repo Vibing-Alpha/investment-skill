@@ -34,7 +34,9 @@ ResolutionStatus = Literal["resolved", "refused"]
 # A.INSTRUMENT_REGISTRY.read: "version-mismatched => re-probe". Bump this
 # whenever the emitted shape or the verdict semantics change, so every cached
 # file written by the old code is re-derived instead of reinterpreted.
-REGISTRY_OUTPUT_VERSION = 1
+# v2 (loop-20261111 ISS-040): `probe_symbol` became required — a v1 entry
+# cannot say which vendor symbol its verdicts describe.
+REGISTRY_OUTPUT_VERSION = 2
 
 _REGISTRY_ARTIFACT = "instrument_type.json"
 _MAP_ARTIFACT = ".etf_identity.json"
@@ -108,6 +110,9 @@ class InstrumentRegistry:
     yfinance_verdict: Mapping[str, Any]
     resolved_at: datetime.datetime
     output_version: int
+    # The vendor symbol the verdicts were probed under (loop-20261111
+    # ISS-037 / ISS-040). Required: an entry that cannot name it is re-probed.
+    probe_symbol: str
 
     def age_days(self, *, now: datetime.datetime | None = None) -> float:
         now = now or datetime.datetime.now(datetime.timezone.utc)
@@ -125,6 +130,7 @@ def validate_instrument_registry(raw: Any) -> InstrumentRegistry:
         yfinance_verdict=_require_mapping(a, raw, "yfinance_verdict"),
         resolved_at=_parse_timestamp(a, "resolved_at", raw.get("resolved_at")),
         output_version=_require_int(a, raw, "output_version"),
+        probe_symbol=_require_str(a, raw, "probe_symbol"),
     )
 
 

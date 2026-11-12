@@ -21,7 +21,7 @@ This is your SOLE input (no other files, no WebSearch). It contains, per the
   non-null and still describe nothing about the fund); the staleness evidence
   text renders the fund's own age instead,
   `thesis_conditions {invalid_if[], entry_attractive_if[]}` (prose), and `evidence[]` — objects
-  `{evidence_id, kind(condition|news|catalyst|staleness), text, meta}`. The `evidence_id`s
+  `{evidence_id, kind(condition|news|catalyst|staleness|identity_unavailable|corporate_action), text, meta}`. The `evidence_id`s
   are the ONLY handles you use to reference evidence.
 - `prior_evidence_ids` and `warnings` — context only.
 - `price_provenance.dropped_sessions`: `[{symbol, sessions}]` — the market sessions this
@@ -117,6 +117,7 @@ Routing (`route` is a BARE enum):
 | Watchlist has NO triggered/near candidate | one `ticker:null` item → `/screen-stocks` (info) |
 | An ETF (`instrument_type: "etf"`) whose thesis has aged out, or whose invalidation conditions warrant re-examining | `/etf-thesis` (watch/critical) |
 | A ticker carrying `identity_unavailable` evidence | `/portfolio` (info) — state the fact, route NOTHING to a stock path |
+| A ticker carrying `corporate_action` evidence (a split since the last sync or the last thesis, or one this run cannot rule out) | `meta.finding == "pre_split_thesis"` → `/investment-thesis`, or `/etf-thesis` for a fund (critical if held, watch otherwise); `"unreconciled"` or `"unknown_history"` → `/portfolio` (critical if held) with the remedy the row's own text names |
 
 - **`instrument_type` decides which routes are even available.** An ETF is not
   a company: `/score-business` and `/investment-thesis` do not apply to it, and
@@ -146,6 +147,23 @@ Routing (`route` is a BARE enum):
   to `/score-business` or `/investment-thesis` — nothing established it is a
   stock. The position stays visible and priced; it is the classification that
   is missing, not the holding.
+
+- **`corporate_action` is standalone evidence.** It reports either a split since the
+  numbers were last synced (`meta.split_date` set) or that the run cannot rule one out
+  (`meta.split_date` null: an unknown history, or a thesis whose authoring day is
+  unreadable or more than a year old). Say a split occurred only when
+  `meta.split_date` is set. Either way the numbers it touches are already withheld
+  from you: an unreconciled or unknown
+  position arrives with `holding.shares`, `holding.cost_basis` and `market_value` null,
+  and a pre-split or unknown thesis arrives with no condition rows and empty
+  `thesis_conditions`. Do not rebuild them from other fields (no `shares x price`, no
+  levels quoted from memory): a pre-split count times a post-split price is the false
+  drawdown this row exists to stop. Cite the row in `evidence_refs` — the digest renders
+  its text, remedy included — and describe the situation in `reason` in your own words
+  (a state sync for a known split, a re-run for an unknown history, a thesis refresh for
+  a pre-split thesis). Do not copy the row's text into `reason`: it can carry position
+  words the vocabulary rule above refuses. Never describe the split as a loss or an
+  invalidation.
 
 - **`stale_bq` does not tell you WHICH of its two causes fired.** The probe
   carries day counts and the state, not the degradation detail, so a BQ that ran

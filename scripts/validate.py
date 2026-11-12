@@ -281,7 +281,8 @@ def _order_price(
     raises ``missing_price_order``. The legacy broker vocabulary is covered
     where it maps onto these semantics — ``limit_buy`` / ``stop_buy`` for
     bounding, ``limit_buy`` / ``limit_sell`` for the ceiling rule below;
-    every other legacy or unknown type string keeps its old projection. ``display_only=True``
+    an uncapped buy of ANY other type string — unknown included — is costed
+    the same conservative way (loop-20261111 ISS-041). ``display_only=True``
     opts a caller out entirely — for rendering a working order's OWN resting
     price, never for a projection that feeds a verdict.
 
@@ -346,14 +347,13 @@ def _order_price(
                     if v is not None]
         capped_by_limit = otype in _LIMIT_HONOURING_TYPES and bool(ceilings)
         if _is_buy(order):
-            # POSITIVE enumeration (schema vocabulary + the legacy broker
-            # buy strings) — a negative rule would sweep in every unknown
-            # type string and silently re-price it.
-            if (
-                not display_only
-                and not capped_by_limit
-                and (otype in _VALID_TYPES or otype in _LEGACY_BUY_TYPES)
-            ):
+            # EVERY uncapped buy is costed at max(explicit, quote) — known or
+            # unknown type. An unknown type string ("MKT", "market_buy") used
+            # to keep its own stated price: $50 against a $100 quote passed a
+            # $75 account that goes to -$25 on the fill (loop-20261111
+            # ISS-041). Re-pricing UP can only cost a false refusal; keeping
+            # the stated price can certify an insolvent order.
+            if not display_only and not capped_by_limit:
                 q = _usable_price(ticker_prices.get(order.get("ticker", "")))
                 return 0 if q is None else max(max(explicit), q)
             if capped_by_limit:
@@ -437,6 +437,13 @@ def _get_shares(holding):
     if isinstance(val, float) and not math.isfinite(val):
         return None
     if abs(val) >= _MAX_ORDER_SHARES:
+        return None
+    # Same rule as `config_gate._is_pos_num` (feedback 2026-11-11 #7): the
+    # preflight refuses a 0-share holding, and a run that skipped the failed
+    # preflight was then told by this validator that the same file was fine.
+    # A closed position is an absent entry, and a negative count would
+    # SUBTRACT from account value.
+    if val <= 0:
         return None
     return val
 
@@ -1007,8 +1014,13 @@ def _entry_permitted(row, compiled_policy, *, action_date):
     # composition screens are what admit the fund, and a 90-day-old
     # composition is a fund nobody has looked at since.
     retrieved = raw.get("profile_retrieved_at")
-    retrieved_date = (parse_canonical_iso_date(retrieved[:10])
-                      if isinstance(retrieved, str) else None)
+    # The run date is an ET calendar day, so the timestamp is converted to
+    # ET before its date is taken: `[:10]` read the UTC date, and a fetch at
+    # 21:00 ET counted as dated after the run (loop-20261111 ISS-006).
+    from scripts.delta.probe import _safe_normalize_to_et_date
+    _retrieved_et = _safe_normalize_to_et_date(retrieved)
+    retrieved_date = (parse_canonical_iso_date(_retrieved_et)
+                      if _retrieved_et is not None else None)
     if retrieved_date is None:
         reasons.append("profile has no readable retrieval date")
     elif retrieved_date > action_date:
@@ -1126,7 +1138,23 @@ def validate_portfolio(
     # with the key PRESENT, sailing past `.get(key, default)` — the sibling
     # readers (portfolio_log, monitor) already normalize with `or`.
     holdings = state.get("holdings") or {}
-    cash = float(state.get("cash") or 0)  # fail-open-ok: $0 cash is a legit state (fully invested)
+    # Absent / null cash is $0 (fully invested). A PRESENT value that is not a
+    # finite non-negative number is corrupt: `.inf` made every ratio 0/NaN
+    # and passed every constraint (loop-20261111 ISS-003). It is costed as
+    # $0 below — the conservative reading — and recorded as a violation.
+    cash_violations: List[Dict[str, Any]] = []
+    _raw_cash = state.get("cash")
+    from scripts.cli_utils import parse_portfolio_cash   # one rule (ISS-091)
+    try:
+        cash = parse_portfolio_cash(_raw_cash)
+    except ValueError:  # fail-open-ok: recorded as invalid_cash below, never a pass
+        cash_violations.append({
+            "constraint": "invalid_cash",
+            "message": (f"cash {_raw_cash!r} is not a finite, non-negative "
+                        f"amount — no ratio can be computed against it "
+                        f"(fail-closed)"),
+        })
+        cash = 0.0
     open_orders = state.get("open_orders") or []
     # A present-but-null/non-numeric price is a MISSING price — it must take
     # the structured missing-price fail-close path (macro.py emits
@@ -1427,6 +1455,7 @@ def validate_portfolio(
     all_violations: List[Dict[str, Any]] = (
         config_violations
         + vocab_violations
+        + cash_violations
         + missing_shares_violations
         + missing_price_violations
         + oversell_violations
@@ -1717,8 +1746,11 @@ def validate_portfolio(
     # filtered afterwards. Deliberately NOT folded into one boolean: a
     # rejected buy must not withhold a valid sell, and this design was
     # revised twice to remove exactly that coupling.
-    import datetime as _dt
-    _action_date = action_date or _dt.date.today()
+    # ET calendar day, like every run date in the pipeline — the host date
+    # kept an approval current a day too long east of ET's midnight
+    # (loop-20261111 ISS-005).
+    from scripts.delta.calendar import today_et
+    _action_date = action_date or today_et()
     order_results = []
     etf_violations = []
     for _order in (proposed_orders or []):
@@ -1766,6 +1798,28 @@ def validate_portfolio(
 # CLI
 # ---------------------------------------------------------------------------
 
+def _split_violations(state, prices, orders, reports_root):
+    """``split_unreconciled`` per unreconciled ticker (orders or not), and
+    ``split_not_cleared`` per proposed order whose ticker the check did not
+    clear. A prices file with no ``ticker_splits`` map cannot be checked
+    and fails the run (``split_check_unavailable``)."""
+    from scripts.corporate_actions import check_splits, not_cleared_message
+    try:
+        verdict = check_splits(state, prices, reports_root=reports_root)
+    except ValueError as exc:
+        return [{"constraint": "split_check_unavailable", "ticker": None,
+                 "message": str(exc)}]
+    out = [{"constraint": "split_unreconciled", "ticker": u["ticker"],
+            "message": u["message"]} for u in verdict.unreconciled]
+    for o in orders:
+        raw = o.get("ticker") if isinstance(o, dict) else None
+        msg = not_cleared_message(verdict, raw)
+        if msg is not None:
+            out.append({"constraint": "split_not_cleared", "ticker": raw,
+                        "message": msg})
+    return out
+
+
 def _main():
     import argparse
 
@@ -1805,6 +1859,10 @@ def _main():
     parser.add_argument(
         "--decision-seal", default=None,
         help="Path to .decision_ctx.json (required for any ETF buy to pass)",
+    )
+    parser.add_argument(
+        "--reports-root", default="reports",
+        help="Stored-artifact root the split check reads theses and logs from",
     )
     args = parser.parse_args()
 
@@ -1869,11 +1927,9 @@ def _main():
     manifest = MANIFEST_NOT_SUPPLIED
     manifest_sha = None
     if args.manifest:
-        from scripts.schemas.etf_manifest import load_etf_manifest
+        from scripts.schemas.etf_manifest import load_etf_manifest_with_sha256
         try:
-            manifest = load_etf_manifest(args.manifest)
-            manifest_sha = hashlib.sha256(
-                Path(args.manifest).read_bytes()).hexdigest()
+            manifest, manifest_sha = load_etf_manifest_with_sha256(args.manifest)
         except (OSError, ValueError) as exc:
             print(f"{prefix}: --manifest {args.manifest} unusable ({exc}); "
                   f"every buy will be blocked", file=sys.stderr)
@@ -1894,6 +1950,14 @@ def _main():
         manifest=manifest, manifest_sha256=manifest_sha,
         decision_seal=seal, compiled_policy=compiled)
 
+    # Split detection (plan 2026-11-11): the CLI, not validate_portfolio,
+    # runs the check — it reads stored artifacts, and the core stays pure.
+    split_violations = _split_violations(state, prices, orders,
+                                         Path(args.reports_root))
+    if split_violations:
+        result["violations"].extend(split_violations)
+        result["passed"] = False
+
     # Concurrency probe 2026-08-03 F3: bind this validation to the EXACT
     # portfolio-state content it ran against. portfolio_log compares the
     # hash at write time — an edit to portfolio-state.yaml between Step 6
@@ -1904,6 +1968,11 @@ def _main():
     # ticker_prices_fingerprint). Same posture at the logger: present and
     # mismatched → REFUSE, absent → legacy WARN.
     result["ticker_prices_sha256"] = ticker_prices_fingerprint(prices)
+    # Which ETF manifest these ETF verdicts were reached against (None when
+    # none was supplied). Step 8 refuses when the manifest on disk differs:
+    # a row deleted or turned stock after Step 6 would otherwise skip the
+    # seal re-check entirely (loop-20261111 ISS-011).
+    result["etf_manifest_sha256"] = manifest_sha
 
     write_output(result, args.output)
 

@@ -51,11 +51,20 @@ _WINDOWS = (
 
 
 def _pct(now: float, then: float) -> float | None:
-    """Percentage change from `then` to `now`. Returns None for non-finite or zero baseline."""
+    """Percentage change from `then` to `now`. Returns None for a non-finite
+    or non-positive baseline (a close is never <= 0; loop-20261111 ISS-052)."""
     import math
-    if not math.isfinite(now) or not math.isfinite(then) or then == 0:
+    if not math.isfinite(now) or not math.isfinite(then) or then <= 0:
         return None
-    return round((now - then) / then * 100, 2)
+    pct = (now - then) / then * 100
+    if not math.isfinite(pct):
+        # Finite closes whose ratio overflows (1e-308 -> 1e308) used to be
+        # written as `Infinity` under exit 0. A null here would read as
+        # "neutral" downstream, so the run is refused instead — the same
+        # treatment as a non-finite last close (loop-20261111 ISS-020).
+        raise RuntimeError(f"sector_signal: percent change overflowed "
+                           f"({then!r} -> {now!r})")
+    return round(pct, 2)
 
 
 def compute_sector_signal(etf_symbol: str, *, period: str = _DEFAULT_PERIOD,
@@ -91,6 +100,13 @@ def compute_sector_signal(etf_symbol: str, *, period: str = _DEFAULT_PERIOD,
         raise RuntimeError(f"sector_signal: no Close values for {etf_symbol!r}")
 
     latest = float(closes[-1])
+    import math
+    if not math.isfinite(latest) or latest <= 0:
+        # A NaN last bar would be written as `current_close: NaN` — not JSON —
+        # under a successful exit (loop-20261111 ISS-016). Same refusal as an
+        # empty history: the trend has no anchor.
+        raise RuntimeError(f"sector_signal: latest close for {etf_symbol!r} "
+                           f"is not a finite positive number ({latest!r})")
     out: dict[str, Any] = {
         "etf_symbol": etf_symbol,
         "etf_name": _resolve_etf_name(etf_symbol),

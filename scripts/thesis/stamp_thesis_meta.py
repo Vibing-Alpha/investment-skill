@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any
@@ -79,6 +80,49 @@ def stamp_meta(
     return thesis
 
 
+# Half a cent: the agent may round the snapshot to the cent, never more.
+_PRICE_TOLERANCE = 0.005
+
+
+def _is_price(x: Any) -> bool:
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
+        return False
+    try:
+        return math.isfinite(x) and x > 0
+    except OverflowError:  # fail-open-ok: an int too large for a float is not a price -> refused
+        return False
+
+
+def current_price_mismatch(thesis: dict[str, Any], report_dir: Path) -> str | None:
+    """Why `meta.current_price` is not the run's snapshot price, or None.
+
+    The ER/CE anchor claims `[API: 01_price_data, snapshot.price]`; nothing
+    else checks that claim, so a different price (an after-hours quote, a
+    stale close) anchored the thesis while saying it was the snapshot
+    (feedback 2026-11-11 #10). Absent → None: the key is optional to the
+    loader. Present but uncheckable → a reason (fail-closed)."""
+    meta = thesis.get("meta")
+    if not isinstance(meta, dict) or "current_price" not in meta:
+        return None
+    cp = meta["current_price"]
+    if not _is_price(cp):
+        return f"meta.current_price {cp!r} is not a positive finite price"
+    price_path = report_dir / "data" / "01_price_data.json"
+    try:
+        snap = json.loads(price_path.read_text(encoding="utf-8")).get("snapshot")
+        sp = snap.get("price") if isinstance(snap, dict) else None
+    except (OSError, ValueError, AttributeError) as e:  # fail-open-ok: returns a refusal reason, never a pass
+        return f"cannot read {price_path.as_posix()} to check meta.current_price ({e})"
+    if not _is_price(sp):
+        return (f"{price_path.as_posix()} has no usable snapshot.price to check "
+                f"meta.current_price {cp} against")
+    if abs(cp - sp) > _PRICE_TOLERANCE:
+        return (f"meta.current_price {cp} is not this run's snapshot.price {sp} "
+                f"— ER and CE must be computed on the snapshot price; re-run "
+                f"the synthesis step")
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--report-dir", required=True, help="reports/{T}/{YYYYMMDD}/")
@@ -121,6 +165,10 @@ def main(argv: list[str] | None = None) -> int:
                 f"{type(thesis).__name__}, expected object",
                 file=sys.stderr,
             )
+            return 1
+        reason = current_price_mismatch(thesis, report_dir)
+        if reason is not None:
+            print(f"FATAL: stamp_thesis_meta: {reason}", file=sys.stderr)
             return 1
         stamp_meta(thesis, ticker=ticker, analysis_date=analysis_date)
         # WebSearch binding marker (Plan B Task 6): stamp iff the sibling

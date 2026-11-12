@@ -30,6 +30,7 @@ def _is_finite_number(v) -> bool:
     except (TypeError, ValueError):
         return False
 
+from scripts.corporate_actions import SHARE_BASIS_UNVERIFIED, share_basis_verdict
 from scripts.fcf_constants import (
     DIVERGENCE_THRESHOLD,
     FCF_SELECTION_REASON_BOTH_INVALID_NULL,
@@ -40,7 +41,9 @@ from scripts.fcf_constants import (
     FCF_SELECTION_REASON_LOW_DIVERGENCE_DEFAULT,
     FCF_SELECTION_REASON_NI_SIGN_ANCHOR,
     FCF_SELECTION_REASON_SHARES_UNAVAILABLE,
+    FCF_SELECTION_REASON_SHARE_BASIS_UNVERIFIED,
     FCF_SELECTION_REASON_SINGLE_PATH_ONLY,
+    FCF_SELECTION_REASON_SPLIT_HISTORY_UNKNOWN,
     FCF_SOURCE_API_FCF,
     FCF_SOURCE_OCF_MINUS_CAPEX,
     validate_fcf_selection_reason,
@@ -879,6 +882,22 @@ def extract_fcf_inputs(
                 result["ttm_fcf"] = None
                 result["fcf_source"] = None
                 result["fcf_selection_reason"] = FCF_SELECTION_REASON_SHARES_UNAVAILABLE
+            elif (_basis := share_basis_verdict(
+                    price_data.get("splits") if isinstance(price_data, dict) else None,
+                    shares_row_period))[0] != "ok":
+                # Share-basis gate (plan 2026-11-12, loop-20261111 ISS-081):
+                # a split after this share count's date leaves TTM FCF /
+                # shares on the old basis against a split-adjusted price
+                # (probe: FCF/share 8.0 -> 16.0, status ok). Same field
+                # writes as shares_unavailable, so reverse DCF skips as today.
+                result["errors"].append(_basis[1])
+                result["fcf_per_share"] = None
+                result["ttm_fcf"] = None
+                result["fcf_source"] = None
+                result["fcf_selection_reason"] = (
+                    FCF_SELECTION_REASON_SHARE_BASIS_UNVERIFIED
+                    if _basis[0] == SHARE_BASIS_UNVERIFIED
+                    else FCF_SELECTION_REASON_SPLIT_HISTORY_UNKNOWN)
             else:
                 # Probe 1E: 6dp JSON hygiene only — 2dp rounding here fed
                 # the ROUNDED value into reverse DCF (a -9% input error on
@@ -952,8 +971,11 @@ def extract_fcf_inputs(
                     FCF_SELECTION_REASON_INSUFFICIENT_QUARTERS,
                 ) or _reason_origin == "gate" else
                 "[Calc: emit-phase per-share conversion]"
-                if result.get("fcf_selection_reason")
-                == FCF_SELECTION_REASON_SHARES_UNAVAILABLE else
+                if result.get("fcf_selection_reason") in (
+                    FCF_SELECTION_REASON_SHARES_UNAVAILABLE,
+                    FCF_SELECTION_REASON_SHARE_BASIS_UNVERIFIED,
+                    FCF_SELECTION_REASON_SPLIT_HISTORY_UNKNOWN,
+                ) else
                 "[Calc: state machine over (api_valid, calc_valid, divergence, ni_anchor)]"
             )
             if result.get("fcf_divergence_pct") is not None:

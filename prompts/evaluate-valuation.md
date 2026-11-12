@@ -87,9 +87,22 @@ the latest fundamentals:
   fixed by a ratio: the per-ADR multiples are unavailable, with that reason.
 - `current_market_cap = current_price × latest_shares_outstanding`
   (balance sheet `outstanding_shares`). This equals the reconciled
-  `market_cap` whenever a `market_cap_reconciliation` block is present; if no
-  such block exists, do not trust the raw snapshot `market_cap` without first
-  verifying `market_cap ≈ price × shares`.
+  `market_cap` whenever a `market_cap_reconciliation` block with `status`
+  `corrected` or `filled` is present (a `skipped` block means the
+  reconciliation refused — read its `reason`); if no such block exists, do
+  not trust the raw snapshot `market_cap` without first verifying
+  `market_cap ≈ price × shares`.
+- Before any `price × shares` or `price / TTM EPS` calculation, read
+  `data/share_basis.json`. If it is missing, treat both verdicts as not `ok`.
+  If `verdict` is not `ok`, do not compute market cap, P/S, P/B or EV/EBITDA
+  by hand; if `pe_verdict` is not `ok`, do not compute P/E by hand. The
+  current price and the reported share count or EPS may be on different
+  split bases. Report those multiples as unavailable and quote `detail` /
+  `pe_detail`. When `verdict` is not `ok`, also do not use any
+  `02_financial_data.json` → `metrics_snapshot` field listed in
+  `metrics_snapshot.market_cap_reconciliation.fields_rescaled`: an earlier
+  fetch rescaled those from the same `price × shares`, so they carry the same
+  basis error.
 - `P/S = current_market_cap / TTM_revenue`, `P/B = current_market_cap /
   total_equity`, `EV/EBITDA = (current_market_cap + net_debt) / TTM_EBITDA`,
   `P/E = current_price / TTM_EPS`.
@@ -423,6 +436,16 @@ with null would raise a non-zero CLI error. The null signals that
 - `fcf_selection_reason == "shares_unavailable"` — state machine
   picked a valid TTM but the balance sheet is missing or
   `outstanding_shares` is non-positive, so per-share conversion failed
+- `fcf_selection_reason == "share_count_basis_unverified"` — a stock split
+  is dated after the share count the per-share conversion would use. Price
+  history is split-adjusted; the reported share count may not be, so TTM FCF
+  per share would be off by the split factor. Quote the `errors` entry
+  (it names the split date and ratio). The per-share lens is unavailable
+  until a filing dated after the split; this says nothing about the business
+- `fcf_selection_reason == "split_history_unknown"` — the split history
+  is missing (a price file written before the split record existed) or does
+  not reach back to the share count's date, so per-share conversion is not
+  attempted. Quote the `errors` entry, which names the refetch remedy
 - `fcf_selection_reason == "insufficient_quarters_for_aligned_window"` —
   the DL4 aligned-quarter gate could not build 4 consecutive aligned
   quarters across income/cash-flow/balance (gapped or non-consecutive
@@ -444,7 +467,11 @@ with null would raise a non-zero CLI error. The null signals that
   `historical_multiples.json` also suppressed `ev_ebitda` (check its
   `warnings` and `summary.ev_ebitda.current_unavailable_reason`), both
   omissions share this one cause — say so once rather than reporting two
-  unrelated gaps.
+  unrelated gaps. When the flagged row is the NEWEST quarter, it is usually
+  the vendor serving a just-filed quarter year-to-date, which corrects
+  itself: on the local runs a re-run 3 days later (ANET, PSIX) or 7 days
+  later (EME) no longer flagged it. Say that a re-run after a few days is expected to
+  clear it, rather than presenting the gap as lasting.
 
 **Also read `cumulative_check_ran` in `fcf_inputs.json` (and in
 `adr_correction.json` when present).** It is `false` when the year-to-date
