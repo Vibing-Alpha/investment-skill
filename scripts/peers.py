@@ -167,6 +167,57 @@ def _aggregate(peer_recs: Dict, field_map: Dict) -> tuple:
     return medians, sample_size, dispersion
 
 
+# A peer whose ps / ev_revenue sits this far (either way) from the median of
+# the other peers' is listed. See _ps_to_ev_revenue.
+_PS_EVR_OUTLIER_FACTOR = 1.5
+
+
+def _ps_to_ev_revenue(peers: Dict, raw: Dict) -> tuple:
+    """Per-peer ps / ev_revenue, and the peers far from the rest of the cohort.
+
+    Over one revenue figure, ps / ev_revenue is market cap / EV: below 1 with
+    net debt, above 1 with net cash. A value far from the cohort's is
+    EVIDENCE that one of the two multiples is on another basis, or of a
+    genuinely large net-cash position; the producer cannot tell which, so it
+    lists the peer and excludes nothing (the medians are unchanged).
+
+    Named failure mode: feedback 2026-12-10 TXG. WAT, just after a merger,
+    read 16.65 / 9.20 = 1.81 against 0.84-0.97 for the other peers, and its
+    values moved medians.ps 4.81 -> 5.93 with nothing said. Over the 61
+    stored peer_multiples.json files (238 peer rows with >= 2 other peers)
+    a 1.5x factor lists 10 rows: 3 are basis defects (WAT; TSM x2, whose
+    statement currency is not its quote currency), 7 are real balance-sheet
+    extremes (FCEL x2 net cash; VSAT x3, ON, LUNR net debt). So the list
+    says "far from the cohort", never "distorted" -- the consumer adjudicates.
+    """
+    # `raw` is ps / ev_revenue from the provider's UNROUNDED values, keyed
+    # like `peers`, for the peers whose two multiples both passed
+    # _try_fetch. The published multiples are rounded to 2 places, and
+    # 1.499 / 1.0 read as 1.50 crossed the 1.5x edge.
+    exact: Dict = {t: r for t, r in raw.items() if t in peers}
+    # The cohort is the identity-verified peers only: a `resolved_as` record
+    # may be another company (excluded from every median), so it is
+    # reported for audit but sets no one's band, its own included. Judged on
+    # unrounded values (only float error is absorbed, below); the published
+    # evidence is rounded to 2 places.
+    cohort = {t: r for t, r in exact.items() if "resolved_as" not in peers[t]}
+    outliers: List = []
+    for t, r in cohort.items():
+        others = sorted(v for k, v in cohort.items() if k != t)
+        if len(others) < 2:
+            continue
+        n = len(others)
+        med = others[n // 2] if n % 2 else (others[n // 2 - 1] + others[n // 2]) / 2
+        # One distance for both sides (a ratio and its reciprocal are equally
+        # far), rounded to 9 places only to absorb float error: 0.15 / 0.10
+        # is 1.4999999999999998, and a peer exactly on the edge flags.
+        if med > 0 and r > 0 and round(max(r / med, med / r), 9) \
+                >= _PS_EVR_OUTLIER_FACTOR:
+            outliers.append({"ticker": t, "ratio": round(r, 2),
+                             "others_median": round(med, 2)})
+    return {t: round(r, 2) for t, r in exact.items()}, outliers
+
+
 def fetch_peer_multiples(tickers: List[str]) -> Dict:
     """Fetch valuation multiples for a list of peer tickers.
 
@@ -200,6 +251,7 @@ def fetch_peer_multiples(tickers: List[str]) -> Dict:
     peers = {}
     errors = []
 
+    raw_ps_evr: Dict = {}
     for ticker in tickers:
         resolved_ticker = ticker
         try:
@@ -218,6 +270,12 @@ def fetch_peer_multiples(tickers: List[str]) -> Dict:
             continue
 
         if multiples:
+            # The ratio comes from the same fetch as the record it sits next
+            # to: a repeated ticker replaces both, or neither.
+            raw_ps_evr.pop(ticker, None)
+            if "ps" in multiples and "ev_revenue" in multiples:
+                raw_ps_evr[ticker] = (info[field_map["ps"]]
+                                      / info[field_map["ev_revenue"]])
             peers[ticker] = {
                 "multiples": multiples,
                 "market_cap": info.get("marketCap"),
@@ -292,6 +350,8 @@ def fetch_peer_multiples(tickers: List[str]) -> Dict:
      cross_currency_ratio_sample_size,
      cross_currency_ratio_dispersion) = _aggregate(identified_peers, field_map)
 
+    ps_to_ev_revenue, ps_to_ev_revenue_outliers = _ps_to_ev_revenue(peers, raw_ps_evr)
+
     import datetime as _dt
 
     result = {
@@ -304,6 +364,8 @@ def fetch_peer_multiples(tickers: List[str]) -> Dict:
         "cross_currency_ratio_medians": cross_currency_ratio_medians,
         "cross_currency_ratio_sample_size": cross_currency_ratio_sample_size,
         "cross_currency_ratio_dispersion": cross_currency_ratio_dispersion,
+        "ps_to_ev_revenue": ps_to_ev_revenue,
+        "ps_to_ev_revenue_outliers": ps_to_ev_revenue_outliers,
         "tickers_requested": tickers,
         "tickers_succeeded": list(peers.keys()),
         "data_source": "yfinance",

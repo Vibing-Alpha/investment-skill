@@ -29,9 +29,12 @@ This dimension's methodology REQUIRES current external information
    outlet + url + access-date:
    `[WebSearch: <outlet>, <url>, accessed <YYYY-MM-DD>]` — the url is the
    actual page consulted (http/https, no whitespace; percent-encode any
-   comma in it), the access date is today's run date. Multiple sources →
-   multiple tags. Bare `[WebSearch: outlet]` tags fail the runtime
-   validator and abort the run.
+   comma in it), the access date is today's run date. The outlet is the
+   publisher's name only — a publication vintage may follow it
+   (`Statista {CURRENT_YEAR}`), but no article title and no comma (`Reuters`, not
+   `Reuters, Inc.`: the validator ends the outlet at the first comma). One
+   space after each comma. Multiple sources → multiple tags. Bare
+   `[WebSearch: outlet]` tags fail the runtime validator and abort the run.
 
 ## Industry Scoping
 
@@ -45,6 +48,14 @@ Before scoring, explicitly define WHICH industry you are analyzing.
   separately and note the split
 - State your scoping decision in the output: `"industry_scope": "Cloud (AWS, 62% of operating income)"`
 - Score based on the scoped industry, not a blended average
+- When you analyze two segments separately, give each one a `segment_views`
+  entry (see Output Format); the enum fields under `evidence` then describe
+  the larger segment
+- Take segment shares from `segmented_revenues` in `02_financial_data.json`,
+  or from the revenue notes (`05_filing_10q_revenue_notes.md`,
+  `05_filing_10k_revenue_notes.md`) when it is empty or older. Rows sharing one
+  `(fiscal_period, dimension)` can mix breakdowns or carry a subtotal: use ONE
+  breakdown whose rows add to total revenue, and never sum the whole group
 
 This scoping decision matters — Amazon scores very differently when analyzed
 as a cloud company vs a retail company.
@@ -115,8 +126,10 @@ Analyze:
   vs downstream (end products/services)
 - **Supplier concentration**: Does the company depend on a few key suppliers?
 - **Customer concentration**: Does it depend on a few key customers?
-  (Note: some of this data may be available from API financial data — check
-  revenue segment data and 10-K risk factors before defaulting to WebSearch)
+  Check the primary disclosures before WebSearch: `05_filing_10k_item_1a.md`
+  (risk factors), `05_filing_10k_item_1.md` (business) and the revenue notes
+  (`05_filing_10k_revenue_notes.md`, `05_filing_10q_revenue_notes.md`), when
+  present. Cite them `[Filing: 10-K]` / `[Filing: 10-Q]`.
 - **Pricing power evidence**: Can it raise prices without losing volume?
   Look for gross margin stability through inflationary periods.
 - **Supply chain classification**:
@@ -204,7 +217,7 @@ Write a JSON file with this structure:
     "industry_lifecycle": {
       "data_points": [],
       "interpretation": "",
-      "s_curve_stage": "growth_maturity",   // emerging | acceleration | growth_maturity | mature
+      "s_curve_stage": "growth_maturity",
       "penetration_rate": "~45% globally [WebSearch: Statista {CURRENT_YEAR}, https://www.statista.com/<page>, accessed <YYYY-MM-DD>]",
       "dominant_force": "Switching costs — iOS ecosystem lock-in drives 90%+ retention"
     },
@@ -212,25 +225,37 @@ Write a JSON file with this structure:
       "data_points": [],
       "interpretation": "",
       "moat_types": ["switching_costs", "intangible_assets", "network_effects"],
-      "moat_trend": "stable"              // widening | stable | narrowing
+      "moat_trend": "stable"
     },
     "value_chain_position": {
       "data_points": [],
       "interpretation": "",
-      "supply_chain_class": "preferred"     // sole_source | preferred | multi_source | commodity
+      "supply_chain_class": "preferred"
     },
     "technology_innovation": {
       "data_points": [],
       "interpretation": "",
       "rd_intensity": "7.2% of revenue [API: income_statements]",
-      "tech_position": "leader"              // leader | fast_follower | laggard
+      "tech_position": "leader"
     }
   },
+  "segment_views": [],
   "peer_tickers": ["MSFT", "GOOGL", "005930.KS"],
-  "red_flags": [],
+  "red_flags": [
+    "Specific problem with its evidence [Filing: 10-K]"
+  ],
   "key_insight": "One sentence: the most important thing about this company's industry position"
 }
 ```
+
+Allowed values: `s_curve_stage` emerging | acceleration | growth_maturity | mature;
+`moat_trend` widening | stable | narrowing; `supply_chain_class` sole_source |
+preferred | multi_source | commodity; `tech_position` leader | fast_follower |
+laggard. The file must parse as plain JSON — no comments. `red_flags` is a
+list of strings, each ending in its source tag; `[]` when none.
+`segment_views` stays `[]` unless you analyze two segments separately; then
+each entry is `{"segment": "...", "revenue_share": "46% [API: 02_financial_data, segmented_revenues]", "s_curve_stage":
+"...", "tech_position": "...", "view": "one sentence with its source tag"}`.
 
 Note: `peer_tickers` lists 3-5 closest publicly traded competitors —
 NEVER the analyzed company itself (a self-entry contaminates the peer
@@ -253,8 +278,11 @@ Source tagging follows `.claude/rules/anti-hallucination.md`, which a subagent o
 another host may not have loaded. Its core: the only tag kinds are `[API: <file>, <field>]`,
 `[WebSearch: <outlet>, <url>, accessed <YYYY-MM-DD>]`, `[Filing: <form>]` and
 `[Calc: <formula>]`, and the validator rejects any other (`[News:]`, `[Derived:]`, ...); a
-figure you computed is `[Calc:]` with the formula shown. In addition:
+figure you computed is `[Calc:]` with the formula shown. Each citation gets its own
+bracket — never put a WebSearch citation inside another tag or two sources in one
+bracket; write adjacent tags instead. In addition:
 
+- Write every string in English, whatever `output_language` says.
 - Compute `overall` as weighted average: `sum(score × weight) / 100`
 - Market share and TAM data require WebSearch with source name and publication date
 - R&D and revenue segment data: check API financial data first, WebSearch only for

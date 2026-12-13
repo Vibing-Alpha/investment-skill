@@ -87,7 +87,9 @@ Examine each upstream output and classify its signal strength:
 Determine the dominant signal:
 - One extreme signal → that signal leads the thesis
 - Multiple extreme signals → strongest leads, cross-validate immediately
-- No extreme signals → mixed analysis, weigh each roughly equally
+- No extreme signals → the strongest leads only if it is at least one grade
+  above every other (e.g. moderate vs two weak); otherwise mixed, weigh each
+  roughly equally
 
 This matters because a stock trading at 35% below fair value with a technical
 breakdown tells a different story than one at 35% below fair value with a
@@ -171,23 +173,36 @@ where probability_weighted_target = sum(scenario_probability * scenario_target)
 Example: target $120, price $100 → ER_ratio = 0.20 → ER = 20.0
 ```
 
+ER is a 12-month return (valuation's scenario targets are 12-month targets).
 Adjust scenario probabilities if events or technicals shift the distribution
-(e.g., imminent positive catalyst increases bull probability).
+(e.g., imminent positive catalyst increases bull probability). A gap between
+this target and valuation's `mid` reported in `divergence_note` goes into
+`conflicts_resolved`. If you changed the probabilities, check your own target
+against `mid` the same way (on opposite sides of the current price, or more
+than 10% of `mid` apart) and record such a gap there too.
 
 **Max Downside** — **unit: percent** (always negative):
 ```
-max_downside_ratio = (bear_target / current_price) - 1
+max_downside_ratio = (floor / current_price) - 1    # floor: the level chosen below
 max_downside = max_downside_ratio * 100    # convert ratio → percent
 
 Example: bear_target $78, price $100 → ratio = -0.22 → max_downside = -22.0
 ```
 
-Use the bear scenario target from valuation.json. If technical analysis shows
-support levels below the bear target, use the lower number.
+Use the lowest of the valuation.json bear target and the qualifying technical
+supports below it. A support qualifies only if it is in `structure.support_levels`
+with strength `strong` or `moderate` and is not the 52-week range (that list
+holds only structural levels — swing lows, gap edges, breakout levels — and the
+52-week range; moving averages and ATR stops are in `dynamic_levels`). Name the level used in `max_downside_source`. When no candidate
+is below the current price (a null bear target or one at or above the price,
+and no qualifying support below it), use the 52-week low and say so; if that
+is not below the price either, stop and report it — max_downside must be
+negative and the schema rejects anything else.
 
 **Capital Efficiency (CE)** — **computed downstream; do NOT emit it.**
 ```
-CE = ER / |max_downside|
+CE = ER / |max_downside|    when ER > 0
+CE = ER                     when ER <= 0  (a deeper downside must never rank better)
 
 CE > 1.0 = favorable risk/reward
 CE < 0.5 = poor risk/reward
@@ -200,7 +215,7 @@ SKILL.md Step 6.3) and writes it into the artifact. **Do not output a
 `capital_efficiency` field** (any value you emit is overwritten). Your job is to
 get ER and max_downside right; CE follows mechanically. It will be null whenever
 ER is null. Understand the formula above so your narrative is consistent with the
-sign (a negative ER ⇒ negative CE ⇒ unfavorable risk/reward).
+sign (a negative ER ⇒ CE equals that ER ⇒ unfavorable risk/reward).
 
 ER and max_downside must carry source tags per anti-hallucination rules —
 emit them in `calculation_audit.expected_return_source` /
@@ -219,9 +234,8 @@ not-computable state in `thesis.conviction_reasoning`. Do NOT fabricate a `0.0`
 renders `null` ER/CE as "—". (`capital_efficiency` is computed downstream and
 becomes null automatically when ER is null — you do not emit it.)
 `max_downside` is ALWAYS required and must be a number (the schema rejects a
-null `max_downside`): when the valuation bear target is null, derive it from a
-technical-structure support floor — recent swing low, key moving average, or the
-52-week low — which exists independent of valuation. A not-computable valuation
+null `max_downside`): when the valuation bear target is null, the rule above
+applies to the qualifying supports alone. A not-computable valuation
 caps conviction (typically `low`) — say so.
 
 ### Step 5. Form Thesis with Conditions
@@ -260,7 +274,8 @@ level, never a rolling one.** Take it from `technical.json`
 `structure.support_levels[].price` / `structure.resistance_levels[].price`,
 or from a valuation scenario target — prices the market actually traded, or
 a value that does not move on its own. Do NOT copy a number out of `atr.*`
-(`stop_1x` / `stop_1_5x` / `stop_2x`) or `bollinger.*`: those are recomputed
+(`stop_1x` / `stop_1_5x` / `stop_2x`), `bollinger.*` or
+`structure.dynamic_levels` (moving averages, ATR stops): those are recomputed
 from THAT DAY's price and volatility every run, so freezing one turns a
 moving number into a defence line nobody knows has drifted. Measured on BE:
 a prior thesis carried 180.10 as a "structural failure level"; it was in fact
@@ -341,19 +356,25 @@ drift. Therefore:
 
 Field notes:
 - `expected_return`: **percent** (e.g. 18.5 means +18.5%), positive means upside. Source: `[Calc: (prob_weighted_target / price - 1) * 100]`. NEVER emit as ratio (0.185). Emit `null` when not computable (no per-share fair value — see the not-computable rule above); never a 0.0 placeholder.
-- `max_downside`: **percent**, always negative (e.g. -22.0). Source: `[Calc: (bear_target / price - 1) * 100]`. May be a technical-support floor when the valuation bear target is null.
-- `capital_efficiency`: **do NOT emit** — computed downstream by the orchestrator (`scripts.thesis.compute_thesis_ce`, SKILL.md Step 6.3) as `ER / |max_downside|`, and set null automatically when ER is null. Any value you write is overwritten.
+- `max_downside`: **percent**, always negative (e.g. -22.0). Source: `[Calc: (floor / price - 1) * 100]`, naming the floor chosen by the Step 4 rule (bear target, qualifying support, or the 52-week-low fallback, said as such).
+- `capital_efficiency`: **do NOT emit** — computed downstream by the orchestrator (`scripts.thesis.compute_thesis_ce`, SKILL.md Step 6.3) by the Step 4 formula, and set null automatically when ER is null. Any value you write is overwritten.
 - `conflicts_resolved`: empty array if no conflicts — but conflicts are common; an empty
   array with three upstream inputs should make you double-check
 
 ### DL3c currency_conversion lineage (preserve from bq_analysis)
 
-The DL3c chain has three modes, distinguished by `bq_analysis.json`'s root fields:
+The DL3c chain has three modes, distinguished by `bq_analysis.json`'s root fields.
+When `bq_analysis.json` has no `_dl3c_version`, use `post_dl3c_usd_native` only
+if this run's `data/fcf_inputs.json` and `data/historical_multiples.json` both
+carry `_dl3c_version: 1` and neither has `status: "error"`, `fx_failure_reason`
+or `currency_conversion`; otherwise `legacy_pre_dl3c`. Emit what the table gives
+for the resulting mode; copy a `currency_conversion` only from
+`bq_analysis.json`.
 
 | bq_analysis state | DL3c mode | What to emit on investment_thesis.json |
 |---|---|---|
-| No `_dl3c_version` field at root | `legacy_pre_dl3c` | Omit both `_dl3c_version` and `currency_conversion` |
-| `_dl3c_version: 1` present, NO `currency_conversion` | `post_dl3c_usd_native` | Emit `_dl3c_version: 1`, omit `currency_conversion` |
+| No `_dl3c_version` field at root, and the fallback above gives `legacy_pre_dl3c` | `legacy_pre_dl3c` | Omit both `_dl3c_version` and `currency_conversion` |
+| `_dl3c_version: 1` present, NO `currency_conversion` (or no `_dl3c_version` and the fallback gives `post_dl3c_usd_native`) | `post_dl3c_usd_native` | Emit `_dl3c_version: 1`, omit `currency_conversion` |
 | `_dl3c_version: 1` present AND `currency_conversion` present (basis=usd_converted) | `post_dl3c_usd_converted` | Emit `_dl3c_version: 1` AND copy `currency_conversion` verbatim |
 
 **Do NOT synthesize a new cert.** When `currency_conversion` is present in
@@ -390,7 +411,7 @@ Structure:
 1. **Verdict line**: TICKER | BQ X.X | Conviction: high/medium/low | One-line thesis
 2. **Signal dashboard**: Dominant signal, alignment, ER / max downside / CE
 3. **Investment case**: Why this is (or is not) attractive now — 2-3 bullets with evidence
-4. **Key risks and invalidation**: Top risks + specific conditions that break the thesis
+4. **Key risks and invalidation**: Top risks (events `undated_watch_items` included; a reused events.json without that field never looked for them — say so) + specific conditions that break the thesis
 5. **Entry conditions and technical levels**: When to act, key price levels
 6. **Bottom line**: One paragraph — the synthesis a portfolio manager needs to decide
    whether to spend more time on this name

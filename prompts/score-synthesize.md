@@ -16,7 +16,7 @@ Three JSON files from Wave 1 scoring:
 
 Also read:
 - `data/00_validation.json` — Data freshness and validation status
-- `strategy.yaml` — output_language, scoring weights (defaults if missing)
+- `strategy.yaml` — output_language
 
 ### Tier Context (delta-era, required)
 
@@ -25,10 +25,11 @@ You receive a `tier_context` block describing what kind of run this is:
 ```yaml
 tier_context:
   tier: full | partial | no_op
+  today_et: <YYYY-MM-DD, today's date in US Eastern time>
+  bq_score_overall: <the one-decimal BQ score scripts/assemble.py will store>
   prior_synthesis_path: <path to prior synthesis.json, or null>
-  pruned_catalyst_count: <int>
-  low_signal_news_count: <int>         # only on no_op
-  low_signal_headlines: [...]          # only on no_op
+  low_signal_news_count: <int|null>    # 0 on a first run; null = classifier output unusable
+  low_signal_headlines: [...]|null     # [] on a first run; null = unknown, never "no news"
   dimensions_copied: [list]            # e.g. ["fundamental"] on partial, all three on no_op
 ```
 
@@ -43,6 +44,12 @@ the forward earnings date's upstream `[WebSearch: ...]` source verbatim,
 including its url + access-date binding
 (`[WebSearch: <outlet>, <url>, accessed <YYYY-MM-DD>]`); never strip the
 binding and never relabel it `[API: 07_earnings]`.
+
+**Past events.** On every tier, leave out any calendar entry whose date
+(or window) ended before `tier_context.today_et`, today's date in US
+Eastern time. Do not use the report directory's `YYYYMMDD` (the last
+trading session, days earlier on a weekend) or your own clock. A past event is evidence for a
+dimension, not a catalyst.
 
 **Every UPSTREAM citation you emit is COPIED, never re-typed.** You have no
 WebSearch and no raw API files, so you cannot author a `[WebSearch: ...]`,
@@ -68,18 +75,28 @@ or key_metrics. Read from `prior_synthesis_path` and:
 
 - Copy verbatim: `watchlist_recommendation`, `conviction`, `thesis`,
   `key_strengths`, `key_risks`, `contradictions`, `key_metrics`.
+- If the copied `watchlist_recommendation` is outside the §3 band of
+  `tier_context.bq_score_overall` and the prior thesis states no override,
+  name the mismatch in `delta_note`; the next full run resolves it.
 - **Do NOT copy freshness/staleness AGES verbatim into summary.md** —
   "data is N days old" claims must be recomputed from TODAY's
   `meta.data_freshness` (a no-op summary that copied "125 天" shipped
   beside a canonical artifact saying 127 days).
-- Modify `catalyst_calendar`: past entries are already pruned before
-  you read (pruned_catalyst_count tells you how many); optionally
-  append newly-discovered catalysts from low_signal news.
-- Emit a new `delta_note` field (one sentence) describing what was
-  observed this run and why the view is unchanged. This is what
-  renders in `summary.md`'s "This Run's Update" section.
+- Modify `catalyst_calendar`: drop the past entries (see "Past events"
+  above). Add none: a low-signal headline carries no date or source tag you
+  can copy. `delta_note` may count the low-signal news; it does not restate
+  a headline's facts or numbers.
 
-### Output: delta_note (new on no_op tier)
+### Output: delta_note (every tier)
+
+Emit `delta_note` on EVERY tier: one English sentence, under 25 words,
+saying what this run observed and what it changed.
+
+- First run (`prior_synthesis_path: null`): say it is the initial analysis.
+- `full` / `partial`: say whether this was a full or a partial rescoring
+  and whether the recommendation or conviction moved against
+  `prior_synthesis_path`.
+- `no_op`: say what was observed and why the view is unchanged.
 
 ```json
 {
@@ -87,8 +104,9 @@ or key_metrics. Read from `prior_synthesis_path` and:
 }
 ```
 
-Keep `delta_note` under 25 words. It's rendered verbatim in the delta
-section of summary.md.
+The orchestrator renders it into `summary.changelog.md` in
+`output_language`. Write `summary.md`'s "This Run's Update" section in
+`output_language` from the same facts — do not paste the English note.
 
 ## Process
 
@@ -114,13 +132,12 @@ Before synthesizing, check for contradictions across dimensions:
 Surface contradictions explicitly. Don't average them away — they are often the
 most important signals.
 
-### 2. Compute BQ Score
+### 2. Read the BQ Score
 
-Weighted average of dimension scores. Default weights (override via strategy.yaml
-`scoring.dimension_weights` if present):
-- Fundamental: 35% — financial reality is the foundation
-- Forward: 35% — trajectory matters as much as current state for growth investing
-- Industry: 30% — structural position enables or constrains everything else
+The BQ score is `tier_context.bq_score_overall`. `scripts/assemble.py`
+computes it from the three dimension scores and the strategy.yaml weights
+(default 35% fundamental, 35% forward, 30% industry). Do not compute it
+yourself.
 
 The overall BQ score is 1-10. But the score alone is not the verdict —
 a company with BQ 7.0 and widening moat is different from BQ 7.0 with
@@ -128,14 +145,18 @@ compressing margins.
 
 ### 3. Determine Watchlist Recommendation
 
-Based on BQ score AND the qualitative picture:
+Based on BQ score AND the qualitative picture. The band is set by
+`tier_context.bq_score_overall` — the one-decimal score `scripts/assemble.py`
+stores in `scores.overall` and the summary prints — never by a weighted
+average you compute yourself (TWST: 6.4875 is stored as 6.5, so its default
+is `add`).
 
-| BQ Score | Default Recommendation | Override Conditions |
+| BQ Score (one decimal) | Default Recommendation | Override Conditions |
 |----------|----------------------|---------------------|
-| 8.0+ | `strong_add` | Unless red flags in any dimension |
-| 6.5-7.9 | `add` | Upgrade to strong_add if all dimensions aligned |
-| 5.0-6.4 | `monitor` | Upgrade to add if ANY ONE dimension is genuinely high-conviction strong — roughly an 8+ / high-quality score on that dimension, NOT merely above-average — via OR-logic: forward trajectory strongly positive, OR industry position clearly advantaged (durable moat / structural leadership), OR current fundamentals clearly superior (high-quality, not merely profitable/stable). A single qualifying dimension admits to the pool even when the blended average sits in monitor range — do NOT require all three. When upgrading on one dimension, state explicitly which other dimensions remain weak and why they don't block admission. Keep `monitor` if no single dimension clears the ~8+ bar. |
-| <5.0 | `pass` | Upgrade to monitor only with clear turnaround evidence |
+| [8.0, 10] | `strong_add` | Unless red flags in any dimension |
+| [6.5, 8.0) | `add` | Upgrade to strong_add if all dimensions aligned |
+| [5.0, 6.5) | `monitor` | Upgrade to add if ANY ONE dimension is genuinely high-conviction strong — roughly an 8+ / high-quality score on that dimension, NOT merely above-average — via OR-logic: forward trajectory strongly positive, OR industry position clearly advantaged (durable moat / structural leadership), OR current fundamentals clearly superior (high-quality, not merely profitable/stable). A single qualifying dimension admits to the pool even when the blended average sits in monitor range — do NOT require all three. When upgrading on one dimension, state explicitly which other dimensions remain weak and why they don't block admission. Keep `monitor` if no single dimension clears the ~8+ bar. |
+| [0, 5.0) | `pass` | Upgrade to monitor only with clear turnaround evidence |
 
 ### 4. Determine Conviction
 
@@ -171,9 +192,12 @@ Apple's China revenue (18% of total), which declined 3% YoY last quarter [API: i
 ### 7. Extract Key Metrics Dashboard
 
 Surface the most important quantitative indicators from the dimension evidence
-into a flat `key_metrics` object. These are NOT new calculations — they are
-already in the dimension JSONs. Your job is to find the best available number
-for each metric and surface it with its source tag.
+into a flat `key_metrics` object. Every metric is optional. For each one, copy
+a figure a dimension file already states, with its tag; or compute it as a
+`[Calc:]` whose operands are figures stated in the dimension files, naming
+them. No dimension prompt is required to produce `eps_ttm`, `roic` or
+`opex_ratio`, so these are often absent — then omit them. Never read raw data
+files to fill a metric.
 
 The metrics answer five fundamental questions about business quality:
 
@@ -207,7 +231,8 @@ If no interpretation is needed, omit `freshness_interpretation`.
 
 ## Output — synthesis.json
 
-Write ONLY the synthesis section. The mechanical assembly of dimension
+Write ONLY the synthesis section, every string in English (`output_language`
+applies to `summary.md` only). The mechanical assembly of dimension
 scores, meta, and the full `bq_analysis.json` is handled by
 `scripts/assemble.py` — you do NOT write `bq_analysis.json`.
 
@@ -231,24 +256,19 @@ silently discarded if present here (see `assemble.py:391` —
     "Description of any cross-dimension contradictions found"
   ],
   "catalyst_calendar": [
-    {"event": "Next earnings", "date": "YYYY-MM-DD", "date_precision": "confirmed", "impact": "high", "direction": "uncertain", "source": "[WebSearch: company IR earnings calendar, https://ir.example.com/events, accessed <YYYY-MM-DD>] [API: 06_analyst_estimates, fiscal_period quarter-end]"},
+    {"event": "Next earnings", "date": "YYYY-MM-DD", "date_precision": "confirmed", "impact": "high", "direction": "uncertain", "source": "[WebSearch: Company IR, https://ir.example.com/events, accessed <YYYY-MM-DD>] [API: 06_analyst_estimates, fiscal_period quarter-end]"},
     {"event": "Contract / partnership / product catalyst", "date": "YYYY-MM-DD", "date_precision": "estimated", "impact": "medium", "direction": "positive", "source": "[API: 03_company_news, Reuters product-launch headline]"}
   ],
   "key_metrics": {
-    "eps_ttm": {"value": 12.25, "unit": "$/share", "source": "[API: income_statements]"},
-    "eps_growth_yoy": {"value": "73.0%", "trend": "accelerating", "source": "[Calc: eps_ttm vs eps_ttm_prior_year]"},
-    "revenue_growth_yoy": {"value": "84.3%", "trend": "accelerating", "source": "[API: income_statements]"},
-    "gross_margin": {"value": "74.4%", "trend": "expanding", "source": "[API: income_statements]"},
-    "operating_margin": {"value": "57.8%", "trend": "expanding", "source": "[API: income_statements]"},
-    "fcf_margin": {"value": "17.7%", "trend": "expanding", "source": "[Calc: fcf_ttm / revenue_ttm]"},
-    "fcf_to_net_income": {"value": "40%", "interpretation": "CapEx-heavy, cash conversion below earnings", "source": "[Calc: fcf_ttm / net_income_ttm]"},
-    "roic": {"value": "28.5%", "trend": "expanding", "source": "[Calc: ebit_ttm * (1 - tax_rate) / invested_capital]"},
-    "net_cash_or_debt": {"value": "$3.1B net cash", "source": "[Calc: cash - total_debt]"},
-    "capex_intensity": {"value": "26.8%", "interpretation": "High — capital-intensive manufacturing", "source": "[Calc: capex_ttm / revenue_ttm]"},
-    "opex_ratio": {"value": "16.6%", "trend": "compressing", "source": "[Calc: opex_ttm / revenue_ttm]"},
-    "rd_intensity": {"value": "7.8%", "source": "[API: income_statements]"}
+    "revenue_growth_yoy": {"value": "84.3%", "trend": "accelerating", "source": "[Calc: 130.0 / 70.55 - 1 = 0.843, from 02_financial_data, income_statements.revenue, $B] (tag copied from scores/fundamental.json evidence.growth_quality)"},
+    "gross_margin": {"value": "74.4%", "trend": "expanding", "source": "[Calc: 96.7 / 130.0 = 0.744, from 02_financial_data, income_statements.gross_profit and revenue, $B] (tag copied from scores/fundamental.json evidence.profitability)"},
+    "operating_margin": {"value": "57.8%", "trend": "expanding", "source": "[Calc: 75.1 / 130.0 = 0.578, from 02_financial_data, income_statements.operating_income and revenue, $B] (tag copied from scores/fundamental.json evidence.profitability)"},
+    "fcf_margin": {"value": "17.7%", "trend": "expanding", "source": "[Calc: 23.0 / 130.0 = 0.177, from scores/fundamental.json evidence.cash_flow FCF TTM and evidence.growth_quality revenue TTM, $B]"},
+    "net_cash_or_debt": {"value": "$3.1B net cash", "source": "[Calc: 11.6 - 8.5 = 3.1, from scores/fundamental.json evidence.balance_sheet cash and total debt, $B]"},
+    "capex_intensity": {"value": "26.8%", "interpretation": "High — capital-intensive manufacturing", "source": "[Calc: 34.8 / 130.0 = 0.268, from 02_financial_data, cash_flows.capital_expenditure and income_statements.revenue, $B] (tag copied from scores/fundamental.json evidence.cash_flow)"}
   },
-  "freshness_interpretation": "Optional — only when validation data needs interpretive context"
+  "freshness_interpretation": "Optional — only when validation data needs interpretive context",
+  "delta_note": "One English sentence, under 25 words, on every tier (see Output: delta_note)"
 }
 ```
 
@@ -265,9 +285,8 @@ counted by `scripts.cli_utils.count_word_equivalents`: in Chinese, Japanese or
 Korean two characters count as one word, so 800 words is about 1,600 characters.
 
 **BQ score display rule:** when quoting the
-overall BQ score, round the weighted average to ONE decimal — identical
-to the canonical rounding `scripts/assemble.py` applies to
-`bq_analysis.json:scores.overall`. Never print more precision (a
+overall BQ score, quote `tier_context.bq_score_overall` — the one-decimal
+value `scripts/assemble.py` stores in `bq_analysis.json:scores.overall`. Never print more precision (a
 summary saying "7.86" beside a canonical "7.9" reads as two different
 scores to the human cross-referencing them).
 
@@ -280,7 +299,8 @@ output. The machine artifact `bq_analysis.json` is unaffected; the
 
 Structure:
 1. **Verdict line**: Ticker | BQ score | Recommendation | Conviction | One-line thesis
-2. **Key metrics table**: 6-8 most telling numbers from key_metrics (compact table)
+2. **Key metrics table**: up to 8 of the most telling numbers from key_metrics
+   (compact table) — fewer when key_metrics holds fewer
 3. **Bull case** (2-3 bullets): What's working, with evidence
 4. **Bear case** (2-3 bullets): What could go wrong, with evidence
 5. **Key contradictions** (if any): Where the dimensions disagree

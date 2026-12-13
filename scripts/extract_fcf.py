@@ -134,6 +134,12 @@ def extract_fcf_inputs(
     Returns: Dict with price, fcf_per_share, discount_rate, warnings, and metadata.
     """
     result = {"status": "ok", "errors": [], "warnings": []}
+    # Whether `fcf_divergence_pct` compared two INDEPENDENT measurements.
+    # None = no divergence was computed; False = the provider's
+    # free_cash_flow equals ocf - |capex| (within tolerance) on at least one
+    # TTM quarter, so an outflow both paths omit there cannot show in the
+    # TTM divergence; True = they differ on every quarter.
+    result["divergence_independent"] = None
     # Where `fcf_selection_reason` was decided. `both_invalid_null` is
     # OVERLOADED — the dual-path state machine sets it, and so do the
     # pre-aggregation currency/structural gates — so the reason VALUE alone
@@ -719,12 +725,54 @@ def extract_fcf_inputs(
                             divergence = abs(ttm_api - ttm_calc) / denom if denom > 0 else 0.0
                             result["fcf_divergence_pct"] = round(divergence * 100, 2)
 
+                            # 2026-12-10 SAIL / 2026-12-11 RBRK: the
+                            # provider builds free_cash_flow as exactly
+                            # ocf - |capital_expenditure| (every row of all
+                            # 42 stored artifacts carrying both, bar one EME
+                            # row), so a 0.0 divergence certified an FCF
+                            # that omits capitalized software — 9.8% high on
+                            # SAIL. Say the check could not have fired; do
+                            # NOT estimate the omitted outflow here.
+                            _same = sum(
+                                math.isclose(
+                                    cf["free_cash_flow"],
+                                    cf["net_cash_flow_from_operations"]
+                                    - abs(cf["capital_expenditure"]),
+                                    rel_tol=1e-9, abs_tol=0.5,
+                                )
+                                for cf in sorted_cfs
+                            )
+                            # ANY identical quarter: an outflow omitted on it
+                            # is invisible to the TTM comparison.
+                            result["divergence_independent"] = _same == 0
+                            if _same:
+                                result["warnings"].append(
+                                    "divergence_independent=false: the "
+                                    "provider's free_cash_flow equals "
+                                    "operating cash flow - |capital_expenditure| "
+                                    f"on {_same} of {len(sorted_cfs)} quarters "
+                                    "of the TTM window, so the TTM "
+                                    "fcf_divergence_pct cannot reveal an "
+                                    "outflow both paths omit on those "
+                                    "quarters. FCF may exclude capitalized "
+                                    "software (internal-use software "
+                                    "development costs), which issuers report "
+                                    "outside purchases of property and "
+                                    "equipment; check the filing's investing "
+                                    "activities before treating this FCF as "
+                                    "the company's own."
+                                )
+
                             # Stage 3d — low divergence
                             if divergence < DIVERGENCE_THRESHOLD:
                                 chosen = ttm_api
                                 result["fcf_source"] = FCF_SOURCE_API_FCF
                                 result["fcf_selection_reason"] = FCF_SELECTION_REASON_LOW_DIVERGENCE_DEFAULT
-                                # NO divergence warning — normal case (noise reduction)
+                                # No divergence warning here (noise reduction);
+                                # the divergence_independent warning above is
+                                # separate and, by owner decision, IS a warning
+                                # — an inert check is a degraded run, unlike
+                                # the D&A omission `cumulative_check_ran` flags.
                             else:
                                 # Stage 3e — must choose
                                 # Read NI anchor from the ALIGNED window
@@ -861,10 +909,12 @@ def extract_fcf_inputs(
             if latest_balance:
                 shares_raw = latest_balance.get("outstanding_shares", 0) or 0  # fail-open-ok: guarded by `_finite_shares` below — fail-closed via FCF_SELECTION_REASON_SHARES_UNAVAILABLE
                 shares_row_period = latest_balance.get("report_period", "?")
+                shares_row = latest_balance
             else:
                 sorted_bs = sorted(balance_sheets, key=lambda x: x.get("report_period") or "")
                 shares_raw = sorted_bs[-1].get("outstanding_shares", 0) or 0  # fail-open-ok: guarded by `_finite_shares` below — fail-closed via FCF_SELECTION_REASON_SHARES_UNAVAILABLE
                 shares_row_period = sorted_bs[-1].get("report_period", "?")
+                shares_row = sorted_bs[-1]
             # Post-impl ISS-024 (fresh-loop2): explicit bool / NaN / Inf
             # / numeric-string guard on outstanding_shares. Pre-fix a
             # bool shares value coerced to 1 (since bool is int subclass),
@@ -918,11 +968,41 @@ def extract_fcf_inputs(
                 # balance_sheets[-1] whenever the newest balance row failed
                 # 3-family alignment. A [-1] tag would send an auditor to a
                 # different (e.g. post-buyback) share count.
+                # The FMP fallback has no point-in-time share count and
+                # backfills each balance row with the quarter's
+                # WEIGHTED-AVERAGE count, tagged by the adapter
+                # (`outstanding_shares_basis`). Feedback 2026-12-09 TWST:
+                # 62.6M weighted vs 68.2M on the 10-K cover; 2026-12-11
+                # SPCX: 12% low after an IPO. Label it — there is no other
+                # share source here to substitute.
+                _weighted = (
+                    shares_row.get("outstanding_shares_basis")
+                    == "weighted_average"
+                )
+                result["shares_basis"] = (
+                    # No tag is not proof of a point-in-time count: FMP
+                    # data fetched before the tag existed is untagged too.
+                    "weighted_average" if _weighted else "unlabeled")
                 result["shares_tag"] = (
                     "[API: 02_financial_data.balance_sheets[period="
                     + str(shares_row_period)
-                    + "].outstanding_shares]"
+                    + "].outstanding_shares"
+                    + (" (weighted_average basis)" if _weighted else "")
+                    + "]"
                 )
+                if _weighted:
+                    result["warnings"].append(
+                        f"shares_basis=weighted_average: fcf_per_share "
+                        f"divides by the weighted-average share count the "
+                        f"provider backfilled for {shares_row_period}, not a "
+                        f"point-in-time count of shares outstanding. After an "
+                        f"IPO, issuance or buyback the two differ (TWST: "
+                        f"62.6M weighted vs 68.2M outstanding), so "
+                        f"fcf_per_share and any price-relative figure built on "
+                        f"it (reverse DCF base, FCF yield) can be off by that "
+                        f"ratio; take the count from the filing's cover page "
+                        f"before relying on them."
+                    )
                 result["quarters_used"] = [
                     cf.get("report_period", "?") for cf in sorted_cfs_final
                 ]

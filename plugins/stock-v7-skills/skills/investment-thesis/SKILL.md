@@ -46,7 +46,7 @@ harness Read path, and every subagent-dispatch path in this skill. If this block
 non-zero (multiple candidate roots, or no repo found), show its stderr to the user and
 **STOP** — run nothing else.
 
-If it prints a `stock-v7: WARNING — version skew` line, relay that warning to the user verbatim and continue — it is advisory only (the installed plugin and the clone are at different versions; it tells the user which half to update), never a stop.
+If it prints a `stock-v7: WARNING — version skew` line, relay that warning to the user verbatim and continue — it is advisory only (the installed plugin and the clone are at different versions; it tells the user which half to update), never a stop. When it says `plugin STALE`, the body you are running is older than the scripts: Read the clone's `.claude/skills/investment-thesis/SKILL.md` and follow it for the remaining steps.
 
 ```bash
 # --- resolver-core ---   (byte-identical to scripts/templates/root_resolver.sh — Task 5 enforces)
@@ -90,7 +90,7 @@ fi
 cd "$ROOT" 2>/dev/null || { echo "stock-v7: run the setup skill first" >&2; exit 1; }
 printf 'STOCK_V7_ROOT=%s\n' "$PWD"   # Step 0 EMITS the resolved abs root (post-cd $PWD) for the agent to capture
 PYBIN="$PWD/.venv/bin/python"; [ -x "$PYBIN" ] || PYBIN="$PWD/.venv/Scripts/python.exe"; [ -x "$PYBIN" ] || PYBIN=python3
-"$PYBIN" -m scripts.version_skew --expected-min "1.25.0" || true   # skew WARNING only (installed plugin vs clone) — never gates; placeholder baked to the release VERSION by the publish-time sync. Run this line VERBATIM — never substitute a version for the placeholder: unsubstituted it exits 0 silently, a guessed one prints a real-looking skew WARNING built from nothing, and the clone's OWN VERSION is the worst of the three — it compares equal by construction, so it exits 0 with no output and reads exactly like a clean check (feedback 2026-09-01)
+"$PYBIN" -m scripts.version_skew --expected-min "1.26.0" || true   # skew WARNING only (installed plugin vs clone) — never gates; placeholder baked to the release VERSION by the publish-time sync. Run this line VERBATIM — never substitute a version for the placeholder: unsubstituted it exits 0 silently, a guessed one prints a real-looking skew WARNING built from nothing, and the clone's OWN VERSION is the worst of the three — it compares equal by construction, so it exits 0 with no output and reads exactly like a clean check (feedback 2026-09-01)
 ```
 
 > **Single-writer note (concurrency probe 2026-08-03):** run dirs are
@@ -183,6 +183,11 @@ Every Bash block below first `cd`s to the captured root and runs scripts via
 | `scripts.reverse_dcf` | Implied growth rate from current price | `--price PRICE --fcf-per-share FCF --discount-rate RATE --output PATH` |
 
 ## Execution (delta-era)
+
+A dispatch the harness refuses for its concurrency limit is not an agent
+failure: wait for a running agent to finish and retry it. Never do an agent's
+work inline instead (the Step 6.5 automatic alpha scan, which may run inline
+by design, is the one exception).
 
 ### Step 0: Resolve + cheap-read probe (no LLM yet)
 
@@ -848,7 +853,10 @@ kept artifact does not carry, and the synthesis agent would transcribe
 that false "events reused from a prior run" label into
 thesis_summary.md. `status: "fresh"` → treat events as a fresh output
 (no context block). Read `bq_analysis.json` from
-same-day or prior BQ dir (the `<BQ_DIR>` Step 5a printed).
+same-day or prior BQ dir (the `<BQ_DIR>` Step 5a printed). Also hand it
+`<captured-abs-ROOT>/<REPORT_DIR>/data/fcf_inputs.json` and
+`<captured-abs-ROOT>/<REPORT_DIR>/data/historical_multiples.json`:
+the prompt's DL3c fallback reads their markers when BQ has none.
 
 Include `<captured-abs-ROOT>/strategy.yaml` in the dispatch input list — the
 prompt's Step 3 user-mandate overlay reads `mandate.style` /
@@ -872,9 +880,10 @@ emphasise the JSON and silently drop the human file:
 > never re-derived with a flipped frame. ONE deterministic carve-out:
 > `capital_efficiency` is computed AFTER synthesis by
 > `scripts.thesis.compute_thesis_ce`, so the summary may state CE as
-> `round(expected_return / abs(max_downside), 4)` computed from the two
-> verbatim JSON fields — the IDENTICAL formula the script applies (any
-> other derivation is forbidden). The demonstrated failure:
+> `round(expected_return / abs(max_downside), 4)` when ER > 0, or
+> `round(expected_return, 4)` when ER <= 0, from the two verbatim JSON
+> fields — the IDENTICAL rule the script applies (any other derivation is
+> forbidden). The demonstrated failure:
 > `margin_of_safety_pct: -15.2` (defined as fair-mid/price − 1) was
 > transcribed as "高于中值 15.2%" — but price-above-mid is a DIFFERENT
 > ratio (price/mid − 1 = +17.9% in that run). Either quote the field with
@@ -903,6 +912,9 @@ Numbers in the delta_note (ER / max downside / CE, current AND prior)
 are quoted VERBATIM at the JSON's own precision — never re-rounded
 (closing round-5: "-16.8% from" beside the prior entry's verbatim
 "-16.75%" made the same run carry two precisions in one changelog).
+Report a CE move only when both runs have ER > 0 (CE is a ratio there and a
+percent at ER <= 0, and a thesis written before CE = ER for ER <= 0 stored
+ER/|max_downside|); otherwise report the ER move.
 
 **Verify both files before proceeding** — a synthesis agent that emits
 only the JSON is a known failure mode (the human deliverable Step 8
@@ -968,9 +980,9 @@ fi
 ```
 
 **Compute `capital_efficiency` deterministically (do NOT trust the LLM's CE).**
-CE = `expected_return / |max_downside|` is pure arithmetic of two fields the
-agent already emits — and LLM-emitted CE drifts (a live MRVL artifact stored
-`+0.37` where the formula gives `-0.37`, flipping a bearish thesis to "favorable
+CE = `expected_return / |max_downside|` when ER > 0, and `expected_return`
+itself when ER <= 0, is pure arithmetic of two fields the agent already emits — and LLM-emitted CE drifts (a live MRVL artifact stored
+`+0.37` where the formula then gave `-0.37`, flipping a bearish thesis to "favorable
 risk/reward"). The orchestrator computes it here, AFTER meta-stamping and BEFORE
 Step 6.4 validation. It sets CE null when ER is null (they travel together) and
 never divides by a zero/garbage `max_downside` (the schema's strict-negative MD
@@ -1029,15 +1041,16 @@ printed value is no longer in context, re-run the full idempotent
 resolver command from Step 5a:
 `"$PYBIN" -m scripts.delta.resolver find-latest-prior --ticker "$TICKER"
 --skill score-business --include-today`) with
-`valuation.json`, `technical.json`, `events.json`, and
-`investment_thesis.json` (all under `<captured-abs-ROOT>/<REPORT_DIR>/`)
+`valuation.json`, `technical.json`, `events.json`,
+`investment_thesis.json`, `data/reverse_dcf.json` and
+`data/peer_multiples.json` (all under `<captured-abs-ROOT>/<REPORT_DIR>/`)
 against the 6 patterns in
 `<captured-abs-ROOT>/prompts/evaluate-alpha.md` (framework mismatch, growth
 expectation gap, dimension split, smart money divergence,
 technical-fundamental disconnect, peer valuation outlier). Write Phase 1
 output to `<captured-abs-ROOT>/<REPORT_DIR>/alpha_scan.json` following the
-schema in the prompt's Scan Output section. Maximum 3 candidates, ranked by
-magnitude and novelty.
+schema in the prompt's Scan Output section. Maximum 3 candidates, ranked as
+the prompt's Scan Rules say.
 
 The `events_freshness` block in `alpha_scan.json` is mandatory — it
 derives from `events.json.meta` (fresh vs reused, days_stale) so a
@@ -1120,7 +1133,9 @@ On user selection:
     Output: <captured-abs-ROOT>/<REPORT_DIR>/alpha_prosecutor.json
   ```
 
-- **Phase 4 — Verdict:** the lead reads both outputs and produces
+- **Phase 4 — Verdict:** the lead reads both outputs (and
+  `<captured-abs-ROOT>/<REPORT_DIR>/investment_thesis.json` for the
+  conditional CE's `max_downside`) and produces
   `<captured-abs-ROOT>/<REPORT_DIR>/alpha_verdict.json` per Phase 4 of
   `<captured-abs-ROOT>/prompts/evaluate-alpha.md` — hypothesis rating,
   evidence balance, forced pre-mortem (specific narrative with
@@ -1181,8 +1196,9 @@ AGENTS_RUN composition correctly omits `alpha_advocate,alpha_prosecutor`
 
 Each Task subagent call returns usage info with `total_tokens`. The
 orchestrator accumulates these across all calls this run (classifier,
-valuation, technical, events [if rerun], synthesis, alpha_advocate +
-alpha_prosecutor [if Phase 3 ran]) plus wall time, and substitutes the
+valuation, technical, events [if rerun], synthesis, alpha_scan [if Phase 1
+was dispatched as a subagent], alpha_advocate + alpha_prosecutor [if Phase 3
+ran]) plus wall time, and substitutes the
 totals into the heredoc below. A total you did not observe is `null`, never
 an estimate and never `0` (an estimate is an invented measurement): `tokens`
 when any call returned no usage block, `duration_s` unless you noted the
@@ -1203,6 +1219,8 @@ decision kind alone:
   cost/audit trail.
 - When events was **reused**, the events agent was NOT invoked, so it must
   NOT appear in the list.
+- When alpha **Phase 1** was dispatched as a subagent (not run inline),
+  append `alpha_scan` — set `ALPHA_SCAN_AGENT` below.
 - When alpha **Phase 3** ran, append `alpha_advocate,alpha_prosecutor`
   (read `$REPORT_DIR/.alpha_status.json` written in Step 6.5 to know).
 
@@ -1233,6 +1251,11 @@ esac
 # Prepend classifier ONLY if it was actually invoked (see prose above).
 if [ -n "$CANONICAL_ANCHOR" ]; then
     AGENTS_RUN="classifier,${AGENTS_RUN}"
+fi
+
+ALPHA_SCAN_AGENT="<yes if Step 6.5 Phase 1 ran as a subagent, else no>"
+if [ "$ALPHA_SCAN_AGENT" = "yes" ]; then
+    AGENTS_RUN="${AGENTS_RUN},alpha_scan"
 fi
 
 # Append alpha Phase 3 agents if they ran
@@ -1288,8 +1311,11 @@ the delta note is free prose that may contain $ or backticks, which an
 unquoted heredoc would silently expand>
 THESIS_DELTA_SECTION_EOF
 
+# Flag and path are two expansions: zsh does not split one expansion that
+# holds both, so argparse would get "--prior /path" as ONE word. This form is
+# two words in bash AND zsh.
 "$PYBIN" -m scripts.delta.append_changelog \
-  ${PRIOR_THESIS_DIR:+--prior "$PRIOR_THESIS_DIR/thesis_summary.changelog.md"} \
+  ${PRIOR_THESIS_DIR:+--prior} ${PRIOR_THESIS_DIR:+"$PRIOR_THESIS_DIR/thesis_summary.changelog.md"} \
   --current "$REPORT_DIR/thesis_summary.changelog.md" \
   --ticker "$TICKER" \
   --delta-section "$DELTA_FILE" \

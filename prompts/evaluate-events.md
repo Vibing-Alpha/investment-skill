@@ -29,7 +29,9 @@ and whether the weight of evidence leans positive or negative.
 - `data/04_insider_data.json` — insider transactions
 - `data/08_institutional.json` — institutional holdings (13F filings)
 - `data/06_analyst_estimates.json` — consensus estimates and revisions
-- `data/07_earnings.json` — **past** earnings results only (no forward/next date)
+- `data/07_earnings.json` — **past** earnings results only (no forward/next date);
+  a print's release date is `announcement_date` when present, `report_period`
+  its fiscal quarter end
 - `data/09_macro_rates.json` — interest rate environment
 - WebSearch: 1-2 targeted queries (see Macro Context below)
 
@@ -106,6 +108,18 @@ Filtering rules:
   calendar estimate is `estimated`.
 - Preserve `date_precision` from the BQ layer (confirmed / estimated /
   approximate). For new catalysts, set precision honestly based on your source.
+  A window is a CALENDAR period, because pruning reads it as one: convert a
+  fiscal period to the calendar period that contains its last day (a fiscal
+  H2 that ends in June is the calendar H1; a fiscal Q4 of November-January is
+  the calendar Q1).
+  A period-form date from BQ (`YYYY-MM`, `YYYY-Qn`, `YYYY-H1`, `YYYY`,
+  `YYYY-YYYY`) is kept as a period, with precision `approximate` whatever BQ
+  said — never converted to a day, unless a dated source narrows it.
+- A material item with no sourceable date (a holder's Form 144 sell-down
+  notice, an undated lock-up or regulatory matter) is not a catalyst: list it
+  in `undated_watch_items` (`[]` when there is none); it does not count in
+  `event_density`, and it
+  enters `overall_event_bias` like any signal of its direction and impact.
 
 ### 3. Signals (three categories from API data)
 
@@ -114,7 +128,7 @@ category produces a net direction and supporting evidence.
 
 #### Insider Activity (`data/04_insider_data.json`)
 
-Classify the net insider direction over the trailing 6 months:
+Classify the net insider direction over the trailing 6 months.
 - `buying`: net purchases dominate — management is putting money in
 - `selling`: net sales dominate — but distinguish informational from routine
 - `neutral`: feed PRESENT (has `summary`/`trades`) but balanced / no meaningful activity
@@ -124,6 +138,20 @@ Classify the net insider direction over the trailing 6 months:
   unavailable". `unknown` MUST NOT tilt the Overall Event Bias (§5).
   (A PRESENT `summary` reporting no recent activity — even with `trades: []` —
   is `neutral`, not `unknown`.)
+
+**Classify only the window you actually have.** `summary` totals every
+returned row, and the rows are not a 6-month window: `coverage` gives the
+dates they span. Count only rows whose `transaction_date` falls in the
+trailing 6 months. If `coverage.earliest_transaction_date` is missing or
+inside that window and the feed may hold more rows (`coverage.truncated` is set, or
+`rows_returned` equals `rows_requested`), the 6-month direction is `unknown`:
+report the direction of the span you do have in the evidence, with its
+dates, and do not let it tilt the Overall Event Bias. A row without a valid
+`transaction_date` cannot be placed in the window: if counting any of the
+undated rows, alone or together, could change the direction, the 6-month
+direction is `unknown`. A file with trades but no `coverage` block predates
+paging, so nothing says how far back the feed reached: if its earliest dated
+trade is inside the window, the 6-month direction is `unknown`.
 
 **10b5-1 planned sales are neutral, not negative.** These are pre-scheduled
 diversification plans and carry no informational content about management's
@@ -210,8 +238,13 @@ than a small fund adding.
 #### Analyst Sentiment (`data/06_analyst_estimates.json` + WebSearch)
 
 Extract:
-- Current consensus rating from API data
-- Target price range (low / median / high) from API data
+- Current consensus rating and target price range (low / median / high):
+  from `06_analyst_estimates.json` `yfinance_analyst` when present — usually
+  absent for US stocks. Its `recommendations` and `price_targets` are separate:
+  take each from where it exists, else a bound WebSearch tag, else unknown.
+  A field the source lacks (a median when only a mean exists) is unknown.
+  Keep the targets' `currency` (and `native_ticker` when present) in
+  `target_range`.
 - Recent rating changes — if the API data does not include individual firm
   actions, use 1 WebSearch query: `"[TICKER] analyst upgrade downgrade
   {CURRENT_YEAR}"` to find recent changes
@@ -229,6 +262,9 @@ from a tier-1 firm is more significant than one from an unknown shop.
 
 ### 4. Event Density
 
+Count company catalysts from `catalyst_calendar` only. Macro events (FOMC,
+CPI) belong in `macro_context` and do not count. An approximate date counts
+only in a window that contains its whole span; its `date_precision` marks it.
 Count catalysts by time horizon:
 - `next_30d`: catalysts within 30 calendar days of today
 - `next_90d`: catalysts within 90 calendar days of today
@@ -339,7 +375,7 @@ fresh-generation date across a chain of reuses.
     {"event": "Next quarterly earnings", "date": "<YYYY-MM-DD>", "date_precision": "confirmed",
      "impact": "high", "direction": "uncertain",
      "context": "Consensus EPS $X.XX; segment guidance is the key variable",
-     "source": "[WebSearch: company IR earnings calendar, https://ir.example.com/events, accessed <YYYY-MM-DD>] [API: 06_analyst_estimates, fiscal_period quarter-end]"},
+     "source": "[WebSearch: Company IR, https://ir.example.com/events, accessed <YYYY-MM-DD>] [API: 06_analyst_estimates, fiscal_period quarter-end]"},
     {"event": "Contract / partnership / product catalyst", "date": "<YYYY-MM-DD>", "date_precision": "estimated",
      "impact": "medium", "direction": "positive",
      "context": "Backlog / revenue recognition begins; ramp over coming quarters",
@@ -362,11 +398,13 @@ fresh-generation date across a chain of reuses.
       "recent_changes": [
         {"firm": "Morgan Stanley", "action": "upgrade", "target": 195, "date": "<YYYY-MM-DD>"}
       ],
-      "target_range": {"low": 150, "median": 180, "high": 210},
+      "target_range": {"low": 150, "median": 180, "high": 210, "currency": "USD"},
       "source": "[WebSearch: analyst consensus roundup, https://<url>, accessed <YYYY-MM-DD>]"
     }
   },
-  "event_density": {"next_30d": 2, "next_90d": 4, "assessment": "catalyst_rich"},
+  "undated_watch_items": [{"item": "Sponsor Form 144 sell-down notice", "direction": "negative",
+    "impact": "medium", "source": "[WebSearch: SEC EDGAR, https://www.sec.gov/<page>, accessed <YYYY-MM-DD>]"}],
+  "event_density": {"next_30d": 1, "next_90d": 2, "assessment": "normal"},
   "overall_event_bias": "moderately_positive",
   "confidence": "medium"
 }

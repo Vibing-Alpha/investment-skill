@@ -620,10 +620,15 @@ def _convert_fmp_income_row(r: Dict) -> Dict:
     """FMP income-statement row -> FDS income_statements row schema."""
     out = _fmp_statement_common(r)
     ni = r.get("netIncome")
-    # EBIT proxy = pretax income + interest expense (textbook). None-safe.
-    ibt = safe_num(r.get("incomeBeforeTax"))
-    intexp = safe_num(r.get("interestExpense"))
-    ebit = (ibt + intexp) if (ibt is not None and intexp is not None) else None
+    # EBIT = operating income, the FDS contract (ebit == operating_income on
+    # every FDS row of the 2026-12 batch). The former proxy, pretax income +
+    # interest expense, carried interest income and other non-operating items
+    # (CRWD 2026-10-31: operating income -0.76M, proxy 47.7M).
+    # `ebitda` is NOT passed through: FMP's field follows no single formula
+    # (MU fixture: operatingIncome + D&A on 1 row, pretax + interest + D&A on
+    # 4, neither on 3; PANW 2026-10-31: ebitda == proxy ebit beside 347M D&A),
+    # and FDS rows carry none. historical_multiples builds EBITDA from ebit +
+    # cash-flow D&A.
     out.update({
         "revenue": r.get("revenue"),
         "cost_of_revenue": r.get("costOfRevenue"),
@@ -634,8 +639,8 @@ def _convert_fmp_income_row(r: Dict) -> Dict:
         "research_and_development": r.get("researchAndDevelopmentExpenses"),
         "operating_income": r.get("operatingIncome"),
         "interest_expense": r.get("interestExpense"),
-        "ebit": ebit,
-        "ebitda": r.get("ebitda"),
+        "ebit": r.get("operatingIncome"),
+        "ebitda": None,
         "income_tax_expense": r.get("incomeTaxExpense"),
         "net_income": ni,
         # FMP `netIncome` is attributable to the common shareholders; pair it
@@ -812,7 +817,17 @@ def _convert_fmp_estimate_row(r: Dict) -> Dict:
 def _convert_fmp_earnings(surprises: List, calendar: List) -> Dict:
     """FMP earnings-surprises (newest-first) + earning_calendar -> FDS
     earnings snapshot schema. Revenue is enriched from the calendar row whose
-    date matches the surprise date. The item-level `currency` is left None —
+    date matches the surprise date.
+
+    `report_period` is that calendar row's `fiscalDateEnding` — the quarter
+    the print covers, the same field the FDS earnings row and the statements
+    carry — and `announcement_date` is the release date. Until 2026-12-11 the
+    release date sat in `report_period`, so anomaly's revenue cross-check
+    (keyed on the statement quarter-end) never matched on an FMP run (RKLB /
+    SPCX / PANW / CRWD feedback). The quarter is unknown (None, never the
+    release date) when no calendar row for the print carries a whole ISO
+    fiscalDateEnding on or before it; when two such rows name different
+    quarters, the revenue is unknown as well. The item-level `currency` is left None —
     FMP earnings carry no currency and we never assume USD. The combined-level
     currency is owned by the caller (set from FDS earnings when present, else
     left None/unknown); it is NOT inferred from the statement currency, since
@@ -823,12 +838,29 @@ def _convert_fmp_earnings(surprises: List, calendar: List) -> Dict:
     actual = safe_num(latest.get("actualEarningResult"))
     est = safe_num(latest.get("estimatedEarning"))
     surprise = (actual - est) if (actual is not None and est is not None) else None
-    rev_actual = rev_est = None
-    for c in calendar:
-        if isinstance(c, dict) and c.get("date") == date:
-            rev_actual = c.get("revenue")
-            rev_est = c.get("revenueEstimated")
-            break
+    rev_actual = rev_est = quarter_end = None
+    rows = [c for c in calendar
+            if isinstance(c, dict) and isinstance(date, str) and c.get("date") == date]
+
+    def _quarter(c):
+        # A whole-string ISO day on or before the print: a quarter cannot end
+        # after the release that reports it, and a suffixed string is no date.
+        fde = c.get("fiscalDateEnding")
+        if isinstance(fde, str) and _is_valid_yyyy_mm_dd(fde) and fde <= date[:10]:
+            return fde
+        return None
+
+    quarters = {q for q in map(_quarter, rows) if q is not None}
+    if len(quarters) == 1:
+        quarter_end = next(iter(quarters))
+        picked = [c for c in rows if _quarter(c) == quarter_end]
+    elif quarters:
+        picked = []  # rows for this print name different quarters: unknown
+    else:
+        picked = rows
+    revenues = [(c.get("revenue"), c.get("revenueEstimated")) for c in picked]
+    if revenues and all(r == revenues[0] for r in revenues):
+        rev_actual, rev_est = revenues[0]
     ra, re_ = safe_num(rev_actual), safe_num(rev_est)
     surprise_rev = (ra - re_) if (ra is not None and re_ is not None) else None
 
@@ -838,7 +870,8 @@ def _convert_fmp_earnings(surprises: List, calendar: List) -> Dict:
     # pair and keeps `surprise_pct` as a deprecated EPS alias derived from
     # the same value, so the two can never diverge.
     return derive_surprise_percents({
-        "report_period": date,
+        "report_period": quarter_end,
+        "announcement_date": date,
         "fiscal_period": None,
         "currency": None,
         "actual_eps": actual,
@@ -948,6 +981,13 @@ def fetch_financials_from_fmp(ticker: str, *, fmp_api_key: str = "") -> AdapterR
     # 182.2M); it is the same denominator EPS uses, so per-share multiples
     # stay self-consistent. Issuance/ADR-ratio skew is handled downstream
     # (adr/correct.py). Only set when the balance row lacks its own value.
+    # The "weighted ≈ point-in-time" premise fails after an IPO, a stock
+    # acquisition or an ATM program (SPCX 2026-09-30: 11.94bn weighted vs
+    # 13.58bn on the 10-Q cover; TWST: 62.6M vs 68.2M), so every backfilled
+    # row says what it is: `outstanding_shares_basis: "weighted_average"`.
+    # fetch._reconcile_market_cap refuses to fill a missing market cap from a
+    # count with that basis; a correction of a cap >25% off still runs (the
+    # weighted-vs-cover gap measured 8-12%) and records shares_basis.
     _shares_by_period = {
         r.get("report_period"): r.get("weighted_average_shares")
         for r in income
@@ -956,6 +996,8 @@ def fetch_financials_from_fmp(ticker: str, *, fmp_api_key: str = "") -> AdapterR
     for b in balance:
         if b.get("outstanding_shares") is None:
             b["outstanding_shares"] = _shares_by_period.get(b.get("report_period"))
+            if b["outstanding_shares"] is not None:
+                b["outstanding_shares_basis"] = "weighted_average"
 
     # codex 2026-05-29 (fail-open gate): the aligned-quarter check downstream
     # validates only date/fiscal_period/currency metadata, not that the rows

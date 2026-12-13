@@ -13,15 +13,25 @@ permitted; that is `P.ENTRY_PERMITTED`'s job over the whole bundle.
 
 **Evidence binding is the point of this module.** A model can write a
 plausible number as easily as a true one, so every observed claim must name
-the artifact field it came from, and the loader re-reads that field from the
-hash-bound bytes and compares. A `[Calc:]` claim names its operands the same
-way and the loader recomputes the formula. Forward-looking conditions are
-different in kind — they describe an observation that has not happened yet —
-so they bind by naming the field to WATCH plus an operator and a threshold,
-and the threshold must equal the number the prose states.
+the artifact field it came from. What `load_etf_bundle` enforces, and no more:
 
-What this cannot do: prove a provider fact is true. It proves the thesis is
-about the data that was actually collected.
+- every cited `field_path` resolves in the hash-bound artifact it names;
+- an `API` reference's `value` equals the value at that path (numbers within
+  `math.isclose` rel/abs 1e-9);
+- a `Calc` reference shows a non-empty `formula` — the formula is NOT
+  recomputed and its `value` is NOT compared (no calc-lint: CLAUDE.md
+  "Standing rejections");
+- a forward-looking condition names a WATCH path whose parent resolves (a
+  top-level path such as `cash_frac`: the key itself is present), an
+  operator from the vocabulary, and a usable threshold. Its `statement` is
+  only required to be non-empty: nothing compares the prose's number with
+  the threshold, so the threshold is the rule that fires.
+
+There is no citable-field allowlist here; the prompt's list is guidance, and
+an off-list path that resolves (with an equal value) loads.
+
+What this cannot do: prove a provider fact is true. It proves each `API`
+number is the one in the data that was actually collected.
 """
 
 from __future__ import annotations

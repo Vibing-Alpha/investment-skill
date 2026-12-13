@@ -46,7 +46,7 @@ harness Read path, and every subagent-dispatch path in this skill. If this block
 non-zero (multiple candidate roots, or no repo found), show its stderr to the user and
 **STOP** — run nothing else.
 
-If it prints a `stock-v7: WARNING — version skew` line, relay that warning to the user verbatim and continue — it is advisory only (the installed plugin and the clone are at different versions; it tells the user which half to update), never a stop.
+If it prints a `stock-v7: WARNING — version skew` line, relay that warning to the user verbatim and continue — it is advisory only (the installed plugin and the clone are at different versions; it tells the user which half to update), never a stop. When it says `plugin STALE`, the body you are running is older than the scripts: Read the clone's `.claude/skills/generative-ui/SKILL.md` and follow it for the remaining steps.
 
 ```bash
 # --- resolver-core ---   (byte-identical to scripts/templates/root_resolver.sh — Task 5 enforces)

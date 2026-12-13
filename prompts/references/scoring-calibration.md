@@ -82,6 +82,12 @@ choice for downstream valuation.
 why, and flag the divergence so downstream P/E comparison can pick a consistent
 basis.
 
+**Reverse case:** GAAP can also sit far ABOVE non-GAAP when it carries a one-time
+or non-operating gain (MSFT: equity-method gains from OpenAI put GAAP EPS at
+1.25x non-GAAP). Score earnings power on the recurring basis, name the one-time
+item with its source tag, and do not let GAAP EPS growth stand for operating
+growth.
+
 ### 4. Cyclical peaks — score normalized earning power, not the trailing peak
 
 For cyclical businesses (memory, commodities, industrials, shipping), trailing
@@ -99,12 +105,54 @@ qualitatively from the cycle pattern — never fabricate a through-cycle margin
 also informs the **Forward** trajectory read (is the trend secular or just
 late-cycle?) and the **Industry** read (secular vs cyclical demand drivers).
 
+### 5. Discrete one-time items — score recurring earning power, show both
+
+One quarter's GAAP net income can carry a disclosed, material, non-recurring
+item: a remeasurement or disposal gain, a goodwill impairment, a discrete tax
+charge or benefit, a contingent-consideration revaluation. Every figure built
+on that net income inherits the item — ROE, net margin, EPS growth, P/E, PEG,
+the `metrics_snapshot` ratios, and any GAAP-basis EPS surprise.
+IRDM 2026-09-30: an after-tax remeasurement gain of 103.9M inside 106.9M of
+net income put snapshot ROE at 28% (about 12% without it) and the reported
+EPS surprise at +192%.
+
+Where to look: `data_quality.net_income_bridge_gaps` in
+`02_financial_data.json` lists quarters whose operating and non-operating
+lines do not reach net income; the 10-Q / 10-K MD&A names the item. An empty
+list does not prove there is none — it reports only gaps above 20% of revenue
+or operating income (whichever is larger), on quarterly rows,
+and `net_income_bridge_coverage.rows_unchecked` counts the dated income-statement
+rows it could not compute at all. It also cannot see an item the provider
+booked INSIDE `nonoperating_income_expense` (equity-stake, remeasurement or
+disposal gains): compare that line with `operating_income` yourself, and treat
+a non-operating line that is large against operating income as a candidate
+item to find in the filing (GOOG 2026-06-30: 98.0B non-operating beside 40.8B
+operating income, empty gap list).
+
+**Action:** when the item is filed, quantified and genuinely non-recurring,
+score Profitability on earning power WITHOUT it; for Growth Quality follow
+`score-fundamental.md`'s EPS-growth rule (score a growth measure the item does
+not touch, usually operating income, beside the GAAP figure). State
+both figures in the evidence, tag the adjusted one `[Filing: ...]` plus
+`[Calc: ...]`, and do not cite the distorted snapshot ratios or the surprise
+as a quality signal. Do not back out a cost that recurs (annual
+restructuring, SBC, routine write-downs): that is operating weakness, not a
+one-time item. Do not estimate the item's size — with no filed amount, say
+the headline figure is distorted and score qualitatively.
+
 ## Forward & Industry dimensions
 
 The cyclical-peak rule (Fundamental §4) applies here too: distinguish secular
 trajectory from late-cycle tailwinds before scoring forward direction or
 industry-growth durability. A demand inflection that is really a cycle peak is
 not a durable forward catalyst.
+
+The one-time-item rule (Fundamental §5) applies to the Forward read too.
+Record each surprise as `score-forward.md` requires — the company's disclosed
+actual against a consensus of the same basis, never a GAAP actual with an
+item removed by you; `unknown` when the basis cannot be established. When a
+non-recurring item produced a beat, keep the recorded result and say in the
+evidence that recurring earning power did not beat.
 
 When a non-USD / ADR name forces you to read raw statement rows, the
 currency-mixed-rows handling inline in each prompt governs *which numbers are

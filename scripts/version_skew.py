@@ -19,8 +19,12 @@ Contract (warning-only — NEVER a gate):
   self-consistent).
 - clone ``VERSION`` <  expected-min → "clone STALE: git pull / re-run
   /stock-v7-setup".
-- clone ``VERSION`` >  expected-min → "plugin STALE: update it in the Cowork
-  plugin UI".
+- clone ``VERSION`` >  expected-min → "plugin STALE: follow the clone's
+  ``.claude/skills/<skill>/SKILL.md`` for this run, then update the plugin
+  (Cowork UI) or, in Claude Code, update or disable it for the clone". The
+  message is the only channel that reaches a stale body, so it carries the
+  instruction itself (feedback 2026-12-10: a stale body skipped the
+  compile_strategy FATAL check).
 - Malformed versions, missing files, even argparse misuse → silent skip.
   ALWAYS exit 0: a version string must not block a money-path run (the
   skill line is additionally ``|| true``-guarded).
@@ -93,8 +97,13 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"stock-v7: WARNING — version skew: clone VERSION {clone_raw} > "
             f"installed plugin {args.expected_min.strip()} (plugin STALE). "
-            f"Update the stock-v7-skills plugin in the Cowork plugin UI so "
-            f"its orchestration matches the clone's scripts. Proceeding anyway.",
+            f"This skill body is older than the clone's scripts and can skip "
+            f"checks they rely on: for the rest of this run, follow the "
+            f"clone's .claude/skills/<this skill>/SKILL.md, which matches the "
+            f"scripts. Afterwards update the stock-v7-skills plugin "
+            f"(Cowork: plugin UI -> Update; Claude Code: /plugin -> update it, "
+            f"or disable it for sessions opened in the clone, whose "
+            f".claude/skills/ already provide every skill). Proceeding.",
             file=sys.stderr,
         )
     return 0

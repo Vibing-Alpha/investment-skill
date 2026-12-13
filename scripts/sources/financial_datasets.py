@@ -54,6 +54,122 @@ def _make_request(url: str) -> Dict:
     return make_request(url)
 
 
+# FDS list endpoints page at 10 rows: `limit` is "the total across all pages,
+# not a page size", and the next page is linked by `next_page_url`, "present
+# only when more results remain" (docs.financialdatasets.ai/api/insider-
+# trades.md, /api/financials/income-statements.md). Reading page one only
+# returned exactly 10 insider trades on every run since 2026-08-04 (limit=50)
+# and 10 statement quarters (limit=16), all PASSED (feedback 2026-12-10 TXG /
+# PANW / S).
+_FD_PAGE_SIZE = 10
+
+def _iso_dates(values) -> list:
+    """The values that are real ISO calendar dates (YYYY-MM-DD), so a
+    coverage bound is never "unknown" or 2026-02-30."""
+    import datetime as _dt
+    out = []
+    for v in values:
+        if isinstance(v, str) and len(v) == 10:
+            try:
+                ok = _dt.date.fromisoformat(v).isoformat() == v
+            except ValueError:
+                continue
+            if ok:
+                out.append(v)
+    return out
+
+
+# Quarterly statement rows requested per family (see fetch_financial_statements
+# for why 16). Public so fetch.py can record the request beside the counts.
+FD_STATEMENT_LIMIT = 16
+
+
+def _row_content_key(row) -> str:
+    return "row:" + json.dumps(row, sort_keys=True, default=str)
+
+
+def _statement_row_key(row) -> str:
+    """A statement row is one report_period (the request is quarterly-only,
+    and `period` spelling — `QUARTERLY` / `quarterly` — is the same quarter
+    to every consumer): a continuation that
+    re-sends a held quarter with OTHER numbers is that quarter again, and
+    taking it would put two versions of one quarter in front of consumers
+    that take the first (EPS check) or count both (growth detection), while
+    extract_fcf strips a null-FCF version before DL4 sees the duplicate
+    (pr17-gate3). Serialized, so a drifted list value cannot make it
+    unhashable; prefixed, so a non-dict row never shares a key with it."""
+    if isinstance(row, dict):
+        return "quarter:" + json.dumps(row.get("report_period"),
+                                       sort_keys=True, default=str)
+    return _row_content_key(row)
+
+
+def _fd_get_paged(url: str, list_key: str, limit: int, row_key=_row_content_key):
+    """GET `url` and follow `next_page_url` until `limit` rows or no link.
+
+    Returns `(response, truncated, page_error)`:
+    - `response` is the FIRST page's object with `list_key` replaced by every
+      row collected (cut to `limit`). A first page that is not a dict, or
+      whose `list_key` is missing / not a list, comes back untouched for the
+      caller's shape check. An exception on the first page propagates.
+    - A continuation that repeats a row an EARLIER page held (by `row_key`:
+      whole-row content by default, the quarter for statements) is not
+      taken at all and paging stops there: a cursor serving a page
+      again or overlapping pages would otherwise fill `limit` with copies.
+      Nothing is dropped from a page that is taken — duplicates inside one
+      page are the provider's own, left for the consumer's checks (DL4
+      refuses a repeated quarter).
+    - `truncated` is None, "confirmed" (fewer than `limit` rows AND a link
+      remained when paging stopped — page error, off-host or repeated link,
+      an overlapping or empty page, page cap) or "possible" (fewer than
+      `limit` rows, no link, and every page a full 10 rows: the shape of a
+      provider cap that sends no link, which the docs say cannot happen but
+      which no live call here has verified).
+    - `page_error` is the exception that stopped paging after page one.
+    """
+    response = _make_request(url)
+    if not isinstance(response, dict) or not isinstance(response.get(list_key), list):
+        return response, None, None
+    rows = list(response[list_key])
+    held = {row_key(r) for r in rows}
+    visited = {url}
+    next_url = response.get("next_page_url")
+    page_error = None
+    pages = 1
+    all_full = len(rows) == _FD_PAGE_SIZE
+    max_pages = -(-limit // _FD_PAGE_SIZE) + 1
+    while next_url and len(rows) < limit:
+        if (not isinstance(next_url, str)
+                or not next_url.startswith(BASE_URL + "/")
+                or next_url in visited
+                or pages >= max_pages):
+            break
+        visited.add(next_url)
+        try:
+            page = _make_request(next_url)
+        except Exception as e:
+            page_error = e
+            break
+        chunk = page.get(list_key) if isinstance(page, dict) else None
+        if not isinstance(chunk, list) or not chunk:
+            break
+        keys = [row_key(r) for r in chunk]
+        if any(k in held for k in keys):
+            break
+        held.update(keys)
+        all_full = all_full and len(chunk) == _FD_PAGE_SIZE
+        rows.extend(chunk)
+        pages += 1
+        next_url = page.get("next_page_url")
+    truncated = None
+    if len(rows) < limit:
+        if next_url:
+            truncated = "confirmed"
+        elif rows and all_full:
+            truncated = "possible"
+    return {**response, list_key: rows[:limit]}, truncated, page_error
+
+
 # ---------------------------------------------------------------------------
 # Numeric finite/bool guard (module-level, used across emit sites)
 # ---------------------------------------------------------------------------
@@ -542,7 +658,11 @@ def fetch_financial_statements(ticker: str) -> AdapterResult:
     # (commit b2a3b323). Regression-locked by
     # tests/test_sources_envelope_contract.py::
     #   test_fetch_financials_limit_captures_fiscal_q4.
-    _common_params = {"ticker": ticker, "period": "quarterly", "limit": 16}
+    # The limit is the TOTAL across 10-row pages (`_fd_get_paged`); before
+    # paging was followed every family stopped at 10 (S 20261209).
+    _common_params = {"ticker": ticker, "period": "quarterly",
+                      "limit": FD_STATEMENT_LIMIT}
+    slot_truncation: dict = {}
 
     # Per-endpoint missing-key guard — ISS-005 fix.
     # Pre-fix: `response.get("income_statements", [])` masked upstream schema
@@ -567,7 +687,12 @@ def fetch_financial_statements(ticker: str) -> AdapterResult:
             f"{BASE_URL}/financials/income-statements?"
             + urllib.parse.urlencode(_common_params)
         )
-        response = _make_request(url)
+        response, _trunc, _page_err = _fd_get_paged(
+            url, "income_statements", FD_STATEMENT_LIMIT, row_key=_statement_row_key)
+        if _page_err is not None:
+            transport_errors.append(_page_err)
+        if _trunc:
+            slot_truncation["income_statements"] = _trunc
         if not isinstance(response, dict):
             print(f"[ERROR] Income response not dict: {type(response).__name__}", file=sys.stderr)
             schema_drift["income"] = True
@@ -588,7 +713,12 @@ def fetch_financial_statements(ticker: str) -> AdapterResult:
             f"{BASE_URL}/financials/balance-sheets?"
             + urllib.parse.urlencode(_common_params)
         )
-        response = _make_request(url)
+        response, _trunc, _page_err = _fd_get_paged(
+            url, "balance_sheets", FD_STATEMENT_LIMIT, row_key=_statement_row_key)
+        if _page_err is not None:
+            transport_errors.append(_page_err)
+        if _trunc:
+            slot_truncation["balance_sheets"] = _trunc
         if not isinstance(response, dict):
             print(f"[ERROR] Balance response not dict: {type(response).__name__}", file=sys.stderr)
             schema_drift["balance"] = True
@@ -607,7 +737,12 @@ def fetch_financial_statements(ticker: str) -> AdapterResult:
             f"{BASE_URL}/financials/cash-flow-statements?"
             + urllib.parse.urlencode(_common_params)
         )
-        response = _make_request(url)
+        response, _trunc, _page_err = _fd_get_paged(
+            url, "cash_flow_statements", FD_STATEMENT_LIMIT, row_key=_statement_row_key)
+        if _page_err is not None:
+            transport_errors.append(_page_err)
+        if _trunc:
+            slot_truncation["cash_flow_statements"] = _trunc
         if not isinstance(response, dict):
             print(f"[ERROR] Cash flow response not dict: {type(response).__name__}", file=sys.stderr)
             schema_drift["cashflow"] = True
@@ -621,6 +756,36 @@ def fetch_financial_statements(ticker: str) -> AdapterResult:
         transport_errors.append(e)
 
     src = "financial_datasets.fetch_financial_statements"
+    # One verdict across the three families: any confirmed loss wins.
+    if "confirmed" in slot_truncation.values():
+        _truncated = "confirmed"
+    elif slot_truncation:
+        _truncated = "possible"
+    else:
+        _truncated = None
+    _trunc_meta = {"truncated": _truncated} if _truncated else {}
+
+    # Identity binding (fortieth round, extending the thirty-ninth's
+    # price/metrics rule) — BEFORE every branch that emits rows: the
+    # transport-error PARTIAL (a continuation page failing in one family
+    # returned the other families' rows unchecked — pr17-gate) and the
+    # per-slot PARTIAL drift path. Any statement row carrying a DIFFERENT
+    # ticker is another issuer's fundamentals under this name. Enforced
+    # only where the field is present; dot/dash variants are the same symbol.
+    for _fam_rows in (result["income_statements"], result["balance_sheets"],
+                      result["cash_flows"]):
+        # Pre-shape-validation, a slot can be arbitrary drift (int/str) —
+        # only lists are scannable; the shape branch below owns the rest.
+        for _r in (_fam_rows if isinstance(_fam_rows, list) else ()):
+            _rt = _r.get("ticker") if isinstance(_r, dict) else None
+            if _identity_mismatch(_rt, ticker):
+                return AdapterResult.failed(
+                    code=ErrorCode.SHAPE_MISMATCH,
+                    detail=(f"response identity mismatch: requested {ticker}, "
+                            f"statement row carries {_rt}"),
+                    source=src, retryable=False,
+                    meta=_trunc_meta or None,
+                )
 
     # ISS-041 (Loop2 backlog): if any sub-fetch raised a transport/HTTP
     # exception, surface that as the cause — pick the highest-severity
@@ -701,7 +866,8 @@ def fetch_financial_statements(ticker: str) -> AdapterResult:
                 data=sanitized_transport_data,
                 error=envelope.error,
                 meta={"source_hint": "fd_financials",
-                      "transport_error_count": len(transport_errors)},
+                      "transport_error_count": len(transport_errors),
+                      **_trunc_meta},
             )
         # All three failed (or some failed + rest empty): re-emit envelope
         # with this entrypoint's source preserved, plus residual data dict.
@@ -714,7 +880,8 @@ def fetch_financial_statements(ticker: str) -> AdapterResult:
             cause=envelope.error.cause,
             data=sanitized_transport_data,
             meta={"source_hint": "fd_financials",
-                  "transport_error_count": len(transport_errors)},
+                  "transport_error_count": len(transport_errors),
+                  **_trunc_meta},
         )
 
     # ISS-005 strengthen: surface schema drift as SHAPE_MISMATCH explicitly,
@@ -752,7 +919,7 @@ def fetch_financial_statements(ticker: str) -> AdapterResult:
                     source=src,
                     retryable=False,
                 ),
-                meta={"source_hint": "fd_financials"},
+                meta={"source_hint": "fd_financials", **_trunc_meta},
             )
         return AdapterResult.failed(
             code=ErrorCode.SHAPE_MISMATCH,
@@ -760,6 +927,7 @@ def fetch_financial_statements(ticker: str) -> AdapterResult:
             source=src,
             retryable=False,
             data=sanitized_drift_data,
+            meta=_trunc_meta or None,
         )
 
     # Shape validation against canonical FD_FINANCIALS_SHAPE — catches
@@ -774,26 +942,6 @@ def fetch_financial_statements(ticker: str) -> AdapterResult:
     # the income/balance lists we DID fetch successfully. Better: clear
     # the bad slot back to [] so the populated slots can still emit as
     # PARTIAL+SHAPE_MISMATCH (preserving what we have).
-    # Identity binding (fortieth round, extending the thirty-ninth's
-    # price/metrics rule) — BEFORE the shape branching, because the
-    # per-slot PARTIAL drift path below emits surviving slots and must not
-    # emit cross-wired ones: any statement row carrying a DIFFERENT ticker
-    # is another issuer's fundamentals under this name. Enforced only where
-    # the field is present; dot/dash variants are the same symbol.
-    for _fam_rows in (result["income_statements"], result["balance_sheets"],
-                      result["cash_flows"]):
-        # Pre-shape-validation, a slot can be arbitrary drift (int/str) —
-        # only lists are scannable; the shape branch below owns the rest.
-        for _r in (_fam_rows if isinstance(_fam_rows, list) else ()):
-            _rt = _r.get("ticker") if isinstance(_r, dict) else None
-            if _identity_mismatch(_rt, ticker):
-                return AdapterResult.failed(
-                    code=ErrorCode.SHAPE_MISMATCH,
-                    detail=(f"response identity mismatch: requested {ticker}, "
-                            f"statement row carries {_rt}"),
-                    source=src, retryable=False,
-                )
-
     # Window-date sanity (forty-first round): a family whose rows exist but
     # NONE carries an ISO-parseable report_period can never form the
     # canonical aligned window — and that unformability is DRIFT, not the
@@ -820,6 +968,7 @@ def fetch_financial_statements(ticker: str) -> AdapterResult:
                         f"the aligned window is unformable by drift, not by "
                         f"the issuer"),
                 source=src, retryable=False,
+                meta=_trunc_meta or None,
             )
 
     v = validate_api_shape(result, FD_FINANCIALS_SHAPE)
@@ -860,8 +1009,12 @@ def fetch_financial_statements(ticker: str) -> AdapterResult:
                     retryable=False,
                     shape_errors=shape_errors,
                 ),
-                meta={"source_hint": "fd_financials"},
+                meta={"source_hint": "fd_financials", **_trunc_meta},
             )
+        if _trunc_meta:
+            return AdapterResult.failed_from_child(
+                AdapterResult.failed_from_shape(v, source=src).error,
+                source=src, meta=_trunc_meta)
         return AdapterResult.failed_from_shape(v, source=src)
 
     # Determine status
@@ -888,10 +1041,26 @@ def fetch_financial_statements(ticker: str) -> AdapterResult:
         _normalize_financials_row_currencies(result),
         numeric_fields=_FINANCIALS_NUMERIC_FIELDS,
     )
+    if status == "PASSED" and _truncated == "confirmed":
+        # Paging stopped with a link still set (off-host link, page cap,
+        # empty page) — a real loss, re-runnable. `possible` stays PASSED:
+        # financials is CRITICAL, a PARTIAL is an entry veto, and the
+        # whole-page-no-link shape also fits a young listing's genuine
+        # 10/20 quarters. It travels as `truncated: possible` instead.
+        return AdapterResult.partial(
+            data=sanitized_data,
+            error=AdapterError(
+                code=ErrorCode.UPSTREAM_ERROR,
+                detail=(f"statement paging stopped below the {FD_STATEMENT_LIMIT}-row "
+                        f"request with next_page_url still set: {sorted(slot_truncation)}"),
+                source=src, retryable=True,
+            ),
+            meta={"source_hint": "fd_financials", **_trunc_meta},
+        )
     if status == "PASSED":
         return AdapterResult.passed(
             data=sanitized_data,
-            meta={"source_hint": "fd_financials"},
+            meta={"source_hint": "fd_financials", **_trunc_meta},
         )
     elif status == "PARTIAL":
         return AdapterResult.partial(
@@ -902,7 +1071,7 @@ def fetch_financial_statements(ticker: str) -> AdapterResult:
                 source=src,
                 retryable=False,
             ),
-            meta={"source_hint": "fd_financials"},
+            meta={"source_hint": "fd_financials", **_trunc_meta},
         )
     else:
         return AdapterResult.failed(
@@ -910,12 +1079,48 @@ def fetch_financial_statements(ticker: str) -> AdapterResult:
             detail="all financial statement fetches returned empty",
             source=src,
             data=sanitized_data,
+            meta=_trunc_meta or None,
         )
 
 
 # ---------------------------------------------------------------------------
 # Company data
 # ---------------------------------------------------------------------------
+
+def company_type_from_facts(category, country, exchange) -> dict:
+    """ADR / foreign / filing-form classification from company facts.
+
+    ONE implementation for the FDS company fetch and the yfinance company
+    fill, which re-derives it once it supplies a country FDS left blank
+    (RKLB 20261210: `country_unknown` / `is_foreign: null` beside a filled
+    `country: United States`).
+    """
+    is_adr = "ADR" in category.upper() if category else False
+    # Fail-closed: missing country is treated as unknown (not assumed US)
+    is_foreign = not is_us_country(country) if country else None
+    is_otc = "OTC" in exchange.upper() if exchange else False
+
+    # Unknown country defaults to 10-K but stays flagged via is_foreign=None.
+    requires_20f = bool(is_adr or is_foreign)
+    detection_source = []
+    if is_adr:
+        detection_source.append("category_contains_ADR")
+    if is_foreign:
+        detection_source.append(f"country={country}")
+    elif is_foreign is None:
+        detection_source.append("country_unknown")
+    return {
+        "is_foreign": is_foreign,
+        "is_adr": is_adr,
+        "is_otc": is_otc,
+        "home_country": country,
+        "exchange": exchange,
+        "filing_type_hint": "20-F" if requires_20f else "10-K",
+        "requires_20f": requires_20f,
+        "currency_warning": False,
+        "detection_source": detection_source,
+    }
+
 
 def fetch_company_data(ticker: str) -> AdapterResult:
     """Fetch company facts with ADR/foreign company detection."""
@@ -956,32 +1161,8 @@ def fetch_company_data(ticker: str) -> AdapterResult:
         sic_code = facts.get("sic_code")
         sic_description = facts.get("sic_description")
 
-        # ADR/Foreign detection
-        is_adr = "ADR" in category.upper() if category else False
-        # Fail-closed: missing country is treated as unknown (not assumed US)
-        is_foreign = not is_us_country(country) if country else None
-        is_otc = "OTC" in exchange.upper() if exchange else False
-
-        # Determine filing type hint
-        if is_adr or is_foreign:
-            filing_type_hint = "20-F"
-            requires_20f = True
-        elif is_foreign is None:
-            # Unknown country — default to 10-K but flag uncertainty
-            filing_type_hint = "10-K"
-            requires_20f = False
-        else:
-            filing_type_hint = "10-K"
-            requires_20f = False
-
-        # Detection source tracking
-        detection_source = []
-        if is_adr:
-            detection_source.append("category_contains_ADR")
-        if is_foreign:
-            detection_source.append(f"country={country}")
-        elif is_foreign is None:
-            detection_source.append("country_unknown")
+        company_type = company_type_from_facts(category, country, exchange)
+        is_adr = company_type["is_adr"]
 
         # ISS-220 4.23 (Loop35 cycle 1): `facts.get("city", "")` returns
         # the default ONLY when the key is absent. When the key is
@@ -991,18 +1172,6 @@ def fetch_company_data(ticker: str) -> AdapterResult:
         location = ", ".join(
             str(x).strip() for x in (city, state, country) if x
         )
-
-        company_type = {
-            "is_foreign": is_foreign,
-            "is_adr": is_adr,
-            "is_otc": is_otc,
-            "home_country": country,
-            "exchange": exchange,
-            "filing_type_hint": filing_type_hint,
-            "requires_20f": requires_20f,
-            "currency_warning": False,
-            "detection_source": detection_source,
-        }
 
         # ISS-085 (Loop6 backlog): finite/bool guard on numeric emit
         # field. employees / market_cap upstream-malformed → coerce None
@@ -1570,13 +1739,46 @@ def fetch_insider_data(ticker: str, limit: int = 50) -> AdapterResult:
         url = f"{BASE_URL}/insider-trades?" + urllib.parse.urlencode({
             "ticker": ticker, "limit": limit,
         })
-        response = _make_request(url)
+        response, truncated, page_error = _fd_get_paged(
+            url, "insider_trades", limit)
         v = validate_api_shape(response, FD_INSIDER_SHAPE)
         if not v.ok:
+            if truncated:
+                return AdapterResult.failed_from_child(
+                    AdapterResult.failed_from_shape(v, source=src).error,
+                    source=src, meta={"truncated": truncated})
             return AdapterResult.failed_from_shape(v, source=src)
         trades = response.get("insider_trades", [])
+        # Identity binding, as for statements: a page carrying another
+        # issuer's trades must not be summed under this name.
+        for _t in trades:
+            _rt = _t.get("ticker") if isinstance(_t, dict) else None
+            if _identity_mismatch(_rt, ticker):
+                return AdapterResult.failed(
+                    code=ErrorCode.SHAPE_MISMATCH,
+                    detail=(f"response identity mismatch: requested {ticker}, "
+                            f"insider trade carries {_rt}"),
+                    source=src, retryable=False,
+                    meta={"truncated": truncated} if truncated else None,
+                )
 
         if not trades:
+            if page_error is not None:
+                # An empty first page that still linked onward, then a
+                # failing page: the cause is the failure, not "no trades".
+                child = adapter_error_from_exception(page_error, source=src).error
+                # No `data`: an empty summary reads as a neutral feed; a
+                # failed fetch must read as unknown.
+                return AdapterResult.failed_from_child(
+                    child, source=src,
+                    meta={"truncated": truncated} if truncated else None)
+            if truncated == "confirmed":
+                return AdapterResult.failed(
+                    code=ErrorCode.UPSTREAM_ERROR,
+                    detail=("empty insider_trades page with next_page_url "
+                            "still set when paging stopped"),
+                    source=src, retryable=True,
+                    meta={"truncated": truncated})
             return AdapterResult.failed(
                 code=ErrorCode.NOT_FOUND,
                 detail="empty insider_trades list",
@@ -1657,21 +1859,52 @@ def fetch_insider_data(ticker: str, limit: int = 50) -> AdapterResult:
         total_bought = sum(abs(_ts(t)) for t in buys)
         total_sold = sum(abs(_ts(t)) for t in sells)
 
-        return AdapterResult.passed(
-            data={
-                "trades": sanitized_trades,
-                "count": len(sanitized_trades),
-                "summary": {
-                    "buy_count": len(buys),
-                    "sell_count": len(sells),
-                    "total_shares_bought": total_bought,
-                    "total_shares_sold": total_sold,
-                    "net_shares": total_bought - total_sold,
-                    "other_count": other_count,
-                    "direction_basis": "open_market_transaction_type",
-                },
+        # The summary totals cover ONLY these rows, so the window they span
+        # travels with them (TXG 20261209: 10 trades over 2026-11-27..30 read
+        # as a 6-month net). Absent dates stay out of min/max, never "".
+        _dates = _iso_dates(t.get("transaction_date") for t in sanitized_trades
+                            if isinstance(t, dict))
+        coverage = {
+            "rows_requested": limit,
+            "rows_returned": len(sanitized_trades),
+            "rows_with_valid_date": len(_dates),
+            "earliest_transaction_date": min(_dates) if _dates else None,
+            "latest_transaction_date": max(_dates) if _dates else None,
+            "truncated": truncated,
+        }
+        data = {
+            "trades": sanitized_trades,
+            "count": len(sanitized_trades),
+            "summary": {
+                "buy_count": len(buys),
+                "sell_count": len(sells),
+                "total_shares_bought": total_bought,
+                "total_shares_sold": total_sold,
+                "net_shares": total_bought - total_sold,
+                "other_count": other_count,
+                "direction_basis": "open_market_transaction_type",
             },
-            meta={"source_hint": "fd_insider"},
+            "coverage": coverage,
+        }
+        if truncated is None:
+            return AdapterResult.passed(data=data, meta={"source_hint": "fd_insider"})
+        # insider is AUXILIARY: PARTIAL demotes only the disclosure-level
+        # top status and never enters degraded_categories (assemble.py), so
+        # it marks the short window without vetoing anything.
+        detail = (f"returned {len(sanitized_trades)} of {limit} requested trades; "
+                  + ("paging stopped with next_page_url still set"
+                     if truncated == "confirmed" else
+                     "whole 10-row pages and no next_page_url"))
+        meta = {"source_hint": "fd_insider", "truncated": truncated}
+        if page_error is not None:
+            child = adapter_error_from_exception(page_error, source=src).error
+            return AdapterResult.partial_from_child(
+                child, data=data, source=src,
+                detail=f"{detail}: {child.detail}", meta=meta)
+        return AdapterResult.partial(
+            data=data, meta=meta,
+            error=AdapterError(code=ErrorCode.UPSTREAM_ERROR, detail=detail,
+                               source=src, retryable=True),
         )
     except Exception as e:
         print(f"[ERROR] Insider trades fetch failed: {type(e).__name__}: {e}", file=sys.stderr)
@@ -2047,6 +2280,21 @@ def fetch_institutional_ownership(
 # Macro interest rates
 # ---------------------------------------------------------------------------
 
+# FDS documents the FED `rate` as "the midpoint of the target range" (a
+# 3.75-4.00% range is returned as 3.875; docs.financialdatasets.ai/api/
+# macro/interest-rates/snapshot.md). Unlabelled, 4.125 reads as a bound
+# (feedback 2026-12-11 MSFT). Other banks' basis is undocumented: no label.
+_RATE_BASIS_BY_BANK = {"FED": "target_range_midpoint"}
+
+
+def _label_rate_basis(rows: list) -> list:
+    for r in rows:
+        if (isinstance(r, dict) and isinstance(r.get("bank"), str)
+                and r["bank"] in _RATE_BASIS_BY_BANK):
+            r["rate_basis"] = _RATE_BASIS_BY_BANK[r["bank"]]
+    return rows
+
+
 def fetch_interest_rates_snapshot() -> AdapterResult:
     """Fetch current interest rates from all major central banks."""
     src = "financial_datasets.fetch_interest_rates_snapshot"
@@ -2064,9 +2312,9 @@ def fetch_interest_rates_snapshot() -> AdapterResult:
                 source=src,
                 data={"rates": []},
             )
-        sanitized_rates = [
+        sanitized_rates = _label_rate_basis([
             sanitize_dict_numerics(r, coerce_bool=True) for r in rates
-        ]
+        ])
         return AdapterResult.passed(
             data={"rates": sanitized_rates},
             meta={"source_hint": "fd_rates_snapshot"},
@@ -2105,14 +2353,29 @@ def fetch_interest_rates_historical(
                 source=src,
                 data={"rates": [], "bank": bank},
             )
-        sanitized_rates = [
+        sanitized_rates = _label_rate_basis([
             sanitize_dict_numerics(r, coerce_bool=True) for r in rates
-        ]
+        ])
+        # One row per calendar day, paged at 10 with no limit parameter
+        # (docs: /api/macro/interest-rates/historical.md). Only page one is
+        # read -- nothing consumes the series -- so the window it actually
+        # spans is stated beside the request (MSFT 20261210: 10 days for a
+        # two-year request, under a name that read as a policy history).
+        _dates = _iso_dates(r.get("date") for r in sanitized_rates
+                            if isinstance(r, dict))
         return AdapterResult.passed(
             data={
                 "rates": sanitized_rates,
                 "bank": bank,
                 "count": len(sanitized_rates),
+                "coverage": {
+                    "observation": "daily",
+                    "requested_start_date": start_date,
+                    "earliest_date": min(_dates) if _dates else None,
+                    "latest_date": max(_dates) if _dates else None,
+                    "rows": len(sanitized_rates),
+                    "more_available": bool(response.get("next_page_url")),
+                },
             },
             meta={"source_hint": "fd_rates_historical"},
         )

@@ -128,8 +128,9 @@ def decide_bq_tier(inputs: BQTierInputs) -> str:
     # 02's latest statement period (STATEMENTS_LAG_DAYS) — the statements API
     # lags a reported quarter (feedback 2026-11-11 #1). Otherwise the
     # source-drift guard suppresses it: 07_earnings.report_period is NOT
-    # source-stable (FDS quarter-end vs FMP announcement date, 22-46 days
-    # apart for one quarter), so do not widen 07 into a general new-quarter
+    # source-stable across runs (FDS quarter-end vs the FMP announcement date
+    # written until 2026-12-11, 22-46 days apart for one quarter; prior runs
+    # keep that form), so do not widen 07 into a general new-quarter
     # signal. (Enforced by test_bq_tier_inputs_earnings_source_drift_suppressed
     # and test_bq_tier_inputs_statements_lagging_a_reported_quarter_forces_full.)
     if inputs.new_earnings_release:

@@ -41,7 +41,7 @@ harness Read path, and every subagent-dispatch path in this skill. If this block
 non-zero (multiple candidate roots, or no repo found), show its stderr to the user and
 **STOP** — run nothing else.
 
-If it prints a `stock-v7: WARNING — version skew` line, relay that warning to the user verbatim and continue — it is advisory only (the installed plugin and the clone are at different versions; it tells the user which half to update), never a stop.
+If it prints a `stock-v7: WARNING — version skew` line, relay that warning to the user verbatim and continue — it is advisory only (the installed plugin and the clone are at different versions; it tells the user which half to update), never a stop. When it says `plugin STALE`, the body you are running is older than the scripts: Read the clone's `.claude/skills/score-business/SKILL.md` and follow it for the remaining steps.
 
 ```bash
 # --- resolver-core ---   (byte-identical to scripts/templates/root_resolver.sh — Task 5 enforces)
@@ -85,7 +85,7 @@ fi
 cd "$ROOT" 2>/dev/null || { echo "stock-v7: run the setup skill first" >&2; exit 1; }
 printf 'STOCK_V7_ROOT=%s\n' "$PWD"   # Step 0 EMITS the resolved abs root (post-cd $PWD) for the agent to capture
 PYBIN="$PWD/.venv/bin/python"; [ -x "$PYBIN" ] || PYBIN="$PWD/.venv/Scripts/python.exe"; [ -x "$PYBIN" ] || PYBIN=python3
-"$PYBIN" -m scripts.version_skew --expected-min "1.25.0" || true   # skew WARNING only (installed plugin vs clone) — never gates; placeholder baked to the release VERSION by the publish-time sync. Run this line VERBATIM — never substitute a version for the placeholder: unsubstituted it exits 0 silently, a guessed one prints a real-looking skew WARNING built from nothing, and the clone's OWN VERSION is the worst of the three — it compares equal by construction, so it exits 0 with no output and reads exactly like a clean check (feedback 2026-09-01)
+"$PYBIN" -m scripts.version_skew --expected-min "1.26.0" || true   # skew WARNING only (installed plugin vs clone) — never gates; placeholder baked to the release VERSION by the publish-time sync. Run this line VERBATIM — never substitute a version for the placeholder: unsubstituted it exits 0 silently, a guessed one prints a real-looking skew WARNING built from nothing, and the clone's OWN VERSION is the worst of the three — it compares equal by construction, so it exits 0 with no output and reads exactly like a clean check (feedback 2026-09-01)
 ```
 
 > **Single-writer note (concurrency probe 2026-08-03):** run dirs are
@@ -156,7 +156,11 @@ Read `instrument_type` from the printed JSON:
 - `unknown` → the two identity sources disagreed or one was unreachable. Show
   `source_verdicts` and **STOP** — do not fetch, do not allocate. An unresolved
   identity authorizes nothing, and guessing from the ticker's name is exactly
-  the shortcut this check exists to remove.
+  the shortcut this check exists to remove. A verdict with
+  `code: unauthorized` means the key is missing, or the provider refused the
+  key or its plan (HTTP 401/402/403): tell the user to check that provider's
+  key in `.env` (e.g. `FMP_API_KEY`) and its plan — a configuration fault,
+  not a property of the ticker.
 
 ## Execution (delta-era)
 
@@ -193,7 +197,10 @@ for (1) the first-time-run branch in Step 2 and (2) composing absolute
 subagent-dispatch paths as `<captured-abs-ROOT>/<REPORT_DIR>/...`.
 
 Read `<captured-abs-ROOT>/strategy.yaml` for user preferences (output_language,
-scoring weights). If `strategy.yaml` does not exist, use defaults:
+scoring weights). `output_language` governs `summary.md` and the changelog
+section only; every JSON artifact, and every string in it, is English
+(`.claude/rules/language.md`) — do not pass the language to the dimension
+agents. If `strategy.yaml` does not exist, use defaults:
 output_language=zh-CN, weights fundamental=0.35/forward=0.35/industry=0.30.
 
 ### Step 1: Probe fetch (subset)
@@ -383,6 +390,9 @@ printf 'TIER=%s\n' "$TIER"
 >    regardless.
 >
 > Anything else: **STOP**. Report which category and which `error_code`.
+> An `unauthorized` code means the key is missing, or the provider refused
+> the key or its plan: name the provider and point the user at its key in
+> `.env` and its plan.
 > (The underlying exit-code semantics — benign absence vs real fault — are
 > not split in `scripts.fetch` yet; `historical_multiples` / `extract_fcf`
 > already do it and are the model when they are.)
@@ -615,13 +625,34 @@ device, not in this container), the subagent's own Write lands in ITS
 container and the file never appears here. Name the tool and the root in the
 dispatch prompt whenever that is how you are reaching the repo — see
 `.claude/rules/skill-architecture.md` #8, "Say WHICH MACHINE the repo is on".
-Agent inputs as in pre-delta (02_financial for fundamental; 02+06+03+05+07
-for forward — the prompt derives beat/miss from estimates-vs-actuals and
-reads `currency_consistency.status` from 02; 02+03 + WebSearch for
-industry), read from `<captured-abs-ROOT>/<REPORT_DIR>/data/`. Follow this input list verbatim — do
-NOT add `00_validation.json` (the dimension agents' input contract is
+Agent inputs, read from `<captured-abs-ROOT>/<REPORT_DIR>/data/`:
+
+| Agent | Data files |
+|---|---|
+| A `score-fundamental.md` | `02_financial_data.json`, `05_filing_*.md`, `06_analyst_estimates.json`, `07_earnings.json` |
+| B `score-forward.md` | `02_financial_data.json`, `03_company_news.json`, `04_insider_data.json`, `05_filing_summary.json`, `05_filing_*.md`, `06_analyst_estimates.json`, `07_earnings.json` + WebSearch |
+| C `score-industry.md` | `02_financial_data.json`, `03_company_news.json`, `05_filing_*.md` + WebSearch |
+
+Each dispatch prompt also gives `today_et`, today's US Eastern date — print it
+from `<captured-abs-ROOT>`, after the `PYBIN=` line every block here starts with:
+`"$PYBIN" -c "from scripts.delta.calendar import today_et; print(today_et().isoformat())"`
+(score-forward drops events that ended before it; the agent's own clock may not be ET).
+
+`05_filing_*.md` means every filing extract the fetch wrote (10-K Items 1 /
+1A / 7, 10-Q Item 2, the revenue notes); a missing one is simply absent.
+`08_institutional.json` and `09_macro_rates.json` are fetched but no BQ
+prompt reads them, so their status never changes a BQ score. Follow this
+input list verbatim — do NOT add `00_validation.json` (the dimension agents' input contract is
 deliberately data-only; validation state is the synthesis agent's read, and
 the two-phase merge in Step 3 already ran so the file is whole).
+
+**A dispatch refused at the concurrent-subagent limit is not "no dispatch"**:
+the tool exists. Keep every agent the tool accepted; wait for one of this
+run's agents to finish, then dispatch again ONLY the refused ones — a second
+agent on an accepted dimension would write the same score file. If none of
+this run's agents is running to wait on, or the refusal persists, STOP and
+tell the user. Never score inline because of
+it — that gives up the dimensions' independence for a transient condition.
 
 **If this host has no sub-agent dispatch** (the skill was itself invoked
 from inside an agent context, so there is no Task tool), do NOT abandon the
@@ -671,17 +702,21 @@ REPORT_DIR=$("$PYBIN" -m scripts.delta.resolver allocate-bq-run --ticker "$TICKE
 PRIOR_DIR=$("$PYBIN" -m scripts.delta.resolver find-latest-prior \
   --ticker "$TICKER" --skill score-business)
 TIER=$("$PYBIN" -c "import json; print(json.load(open('$REPORT_DIR/.run_state.json', encoding='utf-8'))['tier'])")
-TIER_CONTEXT_YAML="$REPORT_DIR/.tier_context.yaml"
-cat > "$TIER_CONTEXT_YAML" <<TIER_CONTEXT_YAML_EOF
-tier_context:
-  tier: $TIER
-  prior_synthesis_path: $PRIOR_DIR/synthesis.json
-  pruned_catalyst_count: <from prior prune>
-  low_signal_news_count: <from classifier>
-  low_signal_headlines: <from classifier>
-  dimensions_copied: <list of dims copied this run>
-TIER_CONTEXT_YAML_EOF
+case "$TIER" in
+  full|partial|no_op) ;;
+  *) echo "FATAL: unexpected tier '$TIER' in .run_state.json" >&2; exit 1 ;;
+esac
+# A serializer writes it, never a shell heredoc: the classifier's
+# headlines are external news text.
+"$PYBIN" -m scripts.clear_stale "$REPORT_DIR/.tier_context.yaml" || exit 1
+"$PYBIN" -m scripts.delta.tier_context "$REPORT_DIR" "$TIER" "$PRIOR_DIR" "$TICKER" || exit 1
 ```
+
+The YAML is written by a serializer, so a headline reaches synthesis as
+quoted text. On a first run the low-signal fields are `0` and `[]`. On a rerun
+without a usable, healthy classifier output they are `null` (unknown, not zero);
+`no_op` cannot happen then, and the block stops if it does. It also stops
+unless all three dimension scores are valid: the `bq_analysis.json` loader refuses fewer.
 
 Before spawning, clear THIS run's synthesis outputs (EVERY tier — the
 synthesis regenerates both files each run, incl. no_op light mode). The
@@ -699,9 +734,12 @@ REPORT_DIR=$("$PYBIN" -m scripts.delta.resolver allocate-bq-run --ticker "$TICKE
 "$PYBIN" -m scripts.clear_stale "$REPORT_DIR/synthesis.json" "$REPORT_DIR/summary.md" || exit 1
 ```
 
-Spawn the synthesis agent with `<captured-abs-ROOT>/prompts/score-synthesize.md`.
-On no_op, the agent reads `prior_synthesis_path` and copies most fields verbatim,
-emitting only a `delta_note`. Output:
+Spawn the synthesis agent with `<captured-abs-ROOT>/prompts/score-synthesize.md`
+and the absolute path of `.tier_context.yaml` — it is the `tier_context` the
+prompt reads.
+On no_op, the agent reads `prior_synthesis_path` and copies most fields
+verbatim. On every tier it emits an English `delta_note`, which Step 6 puts
+into the changelog. Output:
 `<captured-abs-ROOT>/<REPORT_DIR>/synthesis.json` +
 `<captured-abs-ROOT>/<REPORT_DIR>/summary.md`.
 
@@ -857,7 +895,7 @@ ctx_p.write_text(json.dumps(ctx, indent=2, ensure_ascii=False), encoding='utf-8'
 "$PYBIN" -m scripts.assemble \
   --report-dir "$REPORT_DIR" \
   --tier-context-json "$TIER_CONTEXT_JSON" \
-  || { "$PYBIN" -m scripts.clear_stale "$TIER_CONTEXT_JSON" || true; echo "FATAL: scripts.assemble failed — the canonical bq_analysis.json (if present) is a PRIOR run's artifact, not this run's. Fix the failed score/synthesis input and re-run; do NOT record this run as completed." >&2; exit 1; }
+  || { "$PYBIN" -m scripts.clear_stale "$TIER_CONTEXT_JSON" || true; echo "FATAL: scripts.assemble failed — the canonical bq_analysis.json (if present) is a PRIOR run's artifact, not this run's. Fix the failed score/synthesis input and re-run — after any scores/*.json change, from Step 4 (tier_context + synthesis), since the stored score sets the band; do NOT record this run as completed." >&2; exit 1; }
 
 rm -f "$TIER_CONTEXT_JSON" 2>/dev/null || true   # best-effort cleanup, quiet: regenerated next run, and a delete-restricted mount must not make a SUCCEEDED assemble read as failed
 
@@ -880,12 +918,12 @@ except Exception as e:
 `scripts.assemble` now reads `strategy.yaml.scoring.dimension_weights`
 automatically when `--weights` is not passed. Precedence:
 `--weights` CLI > `strategy.yaml` > `DEFAULT_WEIGHTS` (0.35 / 0.35 /
-0.30). A malformed / partial strategy block falls back to defaults.
+0.30). An absent block uses the defaults; a present but invalid one stops the
+run at Step 4 (and at assemble).
 
-Single-dimension runs **fail closed** (exit 1, no `bq_analysis.json`
-written) — at least 2 of 3 dimensions
-(`fundamental` / `forward` / `industry`) must be present in
-`$REPORT_DIR/scores/` for a valid BQ verdict. If a dim agent failed,
+A run without all 3 valid dimension scores (`fundamental` / `forward` /
+`industry` in `$REPORT_DIR/scores/`) **fails closed**: Step 4 stops before
+synthesis, and the `bq_analysis.json` loader refuses fewer. If a dim agent failed,
 re-run the skill; do not attempt to patch around the missing dimension.
 
 ### Step 6: Write run_meta.json and append changelog
@@ -994,11 +1032,12 @@ DELTA_FILE="$REPORT_DIR/.delta_section.md"
 "$PYBIN" -m scripts.clear_stale "$DELTA_FILE" || { echo "FATAL: could not clear the delta staging file $DELTA_FILE — a leftover tail would be appended to this run's changelog section." >&2; exit 1; }
 printf '## Update %s (tier: %s)\n\n' "$TODAY_ET" "$TIER" > "$DELTA_FILE"
 cat >> "$DELTA_FILE" <<'DELTA_SECTION_EOF'
-<one or two sentences from synthesis.delta_note>
+<synthesis.delta_note, rendered in output_language>
 DELTA_SECTION_EOF
 
+# One expansion per word: zsh does not word-split a multi-word :+ alternative.
 "$PYBIN" -m scripts.delta.append_changelog \
-  ${PRIOR_DIR:+--prior "$PRIOR_DIR/summary.changelog.md"} \
+  ${PRIOR_DIR:+--prior} ${PRIOR_DIR:+"$PRIOR_DIR/summary.changelog.md"} \
   --current "$REPORT_DIR/summary.changelog.md" \
   --ticker "$TICKER" \
   --delta-section "$DELTA_FILE" \

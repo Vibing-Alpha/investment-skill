@@ -9,7 +9,7 @@ the technical picture so downstream agents can use it for sizing, timing, and ri
 
 ## Input
 
-- `data/01_price_data.json` — `{snapshot, historical: {daily, weekly, sma_20, sma_50}}`
+- `data/01_price_data.json` — `{snapshot, historical: {daily, weekly, ...}}`
   - `snapshot`: price, week_52_high, week_52_low, volume, previous_close
   - `historical.daily`: ~125 bars (6mo), `{time, open, high, low, close, volume}`
   - `historical.weekly`: ~104 bars (2yr), same OHLCV format
@@ -26,7 +26,10 @@ the technical picture so downstream agents can use it for sizing, timing, and ri
     `last_complete_session_volume_ratio_vs_ma20` in this block. Quote
     those and say which session they describe. `snapshot.price` is still
     live, so entry/stop distances and Bollinger position remain current.
-    Do NOT read a null volume ratio as "no volume".
+    Do NOT read a null volume ratio as "no volume". When
+    `tail_volume_provisional` is true, the last bar's volume is a live quote
+    not yet final (later revisions measured +1% to +23%): read every volume
+    ratio as a lower bound.
     `sessions_behind_last_close` is a SEPARATE question: it counts trading
     sessions between the newest bar actually used and the last session that
     had closed. `complete_used` with a positive count means the provider is
@@ -41,6 +44,14 @@ the technical picture so downstream agents can use it for sizing, timing, and ri
     `last_close` the Bollinger position and every ATR stop are anchored to
     a CLOSE, not the live price, so treat those levels as indicative and
     say so.
+    `tail_volume_provisional: true` means the newest bar's volume is still
+    the live-quote figure, which the provider later revised UP by 1-23% in all 4
+    measured cases: the latest-session volume and the 5-session read
+    may understate participation, so do not call a volume read weak or a
+    rally "on fumes" on that bar alone. `false` means the tail has the
+    round form of a finished bar (a heuristic, not a confirmation). `null`
+    means the producer had too little evidence to tell, or the flag does
+    not apply to this tail. Use the flag as given.
   - `macd`: `{macd_line, signal_line, histogram, crossover, hist_trend, zero_side}`
     - `hist_trend` ∈ `expanding|contracting|flat|reversal|insufficient_data`
       - `reversal` = histogram changed sign between the last two bars
@@ -52,10 +63,7 @@ the technical picture so downstream agents can use it for sizing, timing, and ri
     - when the numeric fields are null (short price history), ALL
       categorical fields read `insufficient_data` — treat MACD as
       UNKNOWN, never as flat/bearish
-    - Implementation detail: SMA-seeded EMA (standard across most retail
-      platforms). May differ in the initial ~3×period bars from Wilder-
-      seeded implementations; values converge thereafter.
-  - `bollinger`: `{upper, middle, lower, width_pct, pct_b, squeeze, position}`
+  - `bollinger`: `{upper, middle, lower, width_pct, pct_b, squeeze, position, position_zone}`
     - `squeeze=true` means **current bandwidth < 75% of prior-period bandwidth**
       (relative compression). This is separate from absolute-bandwidth buckets
       (`tight`/`normal`/`wide`) — a band can be `squeeze=true` while `width_pct`
@@ -64,6 +72,19 @@ the technical picture so downstream agents can use it for sizing, timing, and ri
       (`middle` appears when `std==0`, i.e., all window values are identical;
       `insufficient_data` + null bands + `squeeze=null` = short history —
       treat Bollinger as UNKNOWN, never as lower-half positioning)
+    - `position_zone` grades `position` finer INSIDE the bands: a
+      `lower_half` with pct_b < 0.1 is `near_lower`, an `upper_half` with
+      pct_b > 0.9 is `near_upper`; every other value (including
+      `below_lower` / `above_upper`) equals `position`. Use the producer's
+      value; describe `near_lower` as near the lower band, not "lower half".
+    - `middle` is the mean of the last 20 valid closes the indicators
+      used, each the ADJUSTED close where it is valid and else the raw
+      close; with fewer than 20 valid closes it is null. `historical.sma_20`
+      in `01_price_data` is the mean of the last 20 RAW closes, a partial
+      newest bar included. A
+      dividend in the window (up to 0.14% over 75 stored price files) or an
+      excluded tail can make them differ. The gap is a basis difference,
+      not a signal: do not compare the two as if one moved.
   - `atr`: `{atr_14, atr_pct, stop_1x, stop_1_5x, stop_2x}`
   - `rsi`: `{rsi, avg_gain, avg_loss}`
   - `rsi_divergence`: `bullish_divergence|bearish_divergence|none|insufficient_data`
@@ -73,7 +94,10 @@ the technical picture so downstream agents can use it for sizing, timing, and ri
     - `obv_trend` ∈ `rising|falling|flat|insufficient_data`
     - `price_volume_relationship` ∈ `bullish_confirmation|bearish_divergence|distribution|low_conviction_decline|neutral|insufficient_data`
 
-Use pre-computed values directly. Do not re-derive indicators from raw prices.
+Use the pre-computed `indicators.json` values directly; do not re-derive them.
+What it does not compute — swing points, gaps, MA slope, the weekly MA200 — you
+derive from the bars, tagged `[Calc:]` with the bar dates. Relative strength is
+not computed here (`/portfolio` reads `rs_vs_*_3m` from `scripts.macro`).
 When any indicator returns `insufficient_data`, flag reduced confidence in
 the output rather than inferring a default directional label.
 
@@ -81,8 +105,9 @@ the output rather than inferring a default directional label.
 
 ### 1. Trend
 
-Compare price vs MA20/MA50 (from `historical.sma_20/sma_50`) and approximate
-MA200 from weekly data (~40 bars). Check MA20 vs MA50 ordering.
+Compare price vs MA20/MA50 (from `historical.sma_20/sma_50`, means of raw
+closes) and approximate MA200 from weekly data (~40 bars). Check MA20 vs MA50
+ordering.
 
 **Clean the weekly tail before averaging.** On a mid-week run the provider
 emits TWO incomplete tail rows — a week-to-date bar and a current-day bar
@@ -91,8 +116,9 @@ week in the average (measured on a real run: 158.91 against a clean
 161.77, a 1.8% error in a level being used as support).
 `indicators.json` does not read the weekly series at all, so do it here:
 keep at most ONE row per ISO week (the latest), then drop the snapshot's
-own ISO week unless it is provably complete. Say the MA200 is approximate
-and name the last complete week you used.
+own ISO week unless it is provably complete. Average the weekly raw `close`,
+the basis of `historical.sma_*`, never a mix of close and adjusted close. Say
+the MA200 is approximate and name the last complete week used.
 
 Why MA alignment matters: when price > MA20 > MA50 > MA200, every timeframe
 participant is in profit — no trapped holders selling into rallies. Fully bearish
@@ -100,6 +126,8 @@ alignment means every recent buyer is underwater and rallies face overhead suppl
 
 Classify direction (`uptrend|downtrend|sideways`), strength (`strong|moderate|weak`),
 and pattern (`bullish_aligned`: price>MA20>MA50 | `bearish_aligned`: price<MA20<MA50 | `mixed`).
+For `sideways`, strength rates how well the range holds: `strong` when both
+edges were tested and held, `weak` when the edges are not defined.
 
 ### 2. Momentum
 
@@ -133,16 +161,19 @@ band can be `squeeze=false` (stable narrow regime). Report both.
 
 ### 4. Structure
 
-Identify support/resistance from ONLY data-derived sources:
-- MA levels (MA20, MA50, MA200) as dynamic support/resistance
-- 52-week range from `snapshot.week_52_high/week_52_low`
-- Prior swing highs/lows (local extrema held 3+ bars each side)
-- ATR stop levels from `atr.stop_1x/stop_1_5x`
+`support_levels` / `resistance_levels` hold STRUCTURAL levels only — prices the
+market actually traded (downstream freezes them into invalidation prices and the
+max-downside floor): prior swing highs/lows (held 3+ bars each side), unfilled
+gap edges, breakout/breakdown levels, and the 52-week range from `snapshot`.
+Moving averages and ATR stops are recomputed daily: list them in
+`dynamic_levels`, never in the support/resistance lists.
 
-Do NOT fabricate round numbers. Every level needs a data source. Rate each as
-`strong` (confluent or tested 2+ times), `moderate` (single clear source), or
-`weak` (approximate or short timeframe). Calculate distance from current price
-to nearest support and resistance as percentages.
+Do NOT fabricate round numbers. Every level needs a data source. A broken
+support above the price is resistance, and the reverse. Rate each as `strong`
+(tested 2+ times, or confluent), `moderate` (one clear source), or `weak`
+(approximate, short timeframe, or older than your daily bars). Calculate the
+distance to the nearest support and resistance as percentages, skipping a level
+within 0.5 × `atr_14` of the price.
 
 ### 5. Volume
 
@@ -153,12 +184,18 @@ first real selling pressure.
 Read from `indicators.json` (all of these live under the `volume.` block —
 see the structure list above; none are root-level keys):
 - `volume.volume_ratio_vs_ma20`: >1.5 = elevated, <0.7 = thin
-- `volume.volume_ratio_5d_20d`: detects emerging volume trends
+- `volume.volume_ratio_5d_20d`: the last 5 sessions' mean volume over the 20
+  sessions before them. It is rounded for display; the label below is decided
+  on the unrounded ratio, so at a shown 1.10 or 0.90 trust the label. Where
+  that baseline is missing it may instead be the 5-session mean over the
+  20-session mean that includes them. A `null`, in any case, is no reading:
+  report it as unavailable.
 - `obv_trend`: `rising` (accumulation) | `falling` (distribution) | `flat` |
   `insufficient_data` (treat as unknown — do not infer direction)
 - `price_volume_relationship` (last 5 sessions vs prior 20-day baseline):
   - `bullish_confirmation`: 5d price up + 5d volume >110% of 20d baseline (healthy)
-  - `bearish_divergence`: 5d price up + 5d volume <90% of baseline (rally on fumes)
+  - `bearish_divergence`: 5d price up + 5d volume <90% of baseline (rally on
+    fumes; with a provisional newest bar, apply the rule below)
   - `distribution`: 5d price down + 5d volume expanding (institutional selling)
   - `low_conviction_decline`: 5d price down + 5d volume contracting (orderly pullback)
   - `neutral`: price + volume both within baseline bands (no clear read)
@@ -166,9 +203,16 @@ see the structure list above; none are root-level keys):
     than 25 valid paired bars, mismatched input lengths, or an unusable
     prior-volume baseline) — do not infer a direction
 
-Always state explicitly whether volume confirms or contradicts the price action.
+Always state explicitly whether volume confirms or contradicts the price action:
+`trend_confirmation` is `confirms`, `contradicts`, or `mixed` (the reads
+disagree, one event bar carries the label, or the label is `neutral` /
+`insufficient_data` — then name that label).
 When the label is `neutral` or `insufficient_data`, say so — do not fabricate
-a directional read.
+a directional read. When `input_completeness.tail_volume_provisional` is
+`true`, a `bearish_divergence` label or a low ratio may come from the
+understated newest bar: report the label as the producer gave it, say the
+newest bar is provisional, and call the rally weak only if the sessions
+before it show the same.
 
 ## Timing Assessment
 
@@ -203,9 +247,9 @@ divergence at highs, declining volume during trend, price extended far from MAs.
 
 **One event candle is ONE signal, not four.** An earnings or announcement bar
 pushes RSI, %B, the MACD histogram and the MA deviation to extremes together
-by construction. Count that as a single observation and say which event drove
-it; reading them as four independent confirmations manufactures conviction
-out of one day.
+by construction. Count that as a single observation and give its date; you
+have no news or event inputs, so do not name its cause. Reading them as four
+independent confirmations manufactures conviction out of one day.
 
 You have NO earnings date. `07_earnings.json` carries past prints only and is
 not in your inputs; the forward date is WebSearch-sourced by the events agent
@@ -226,7 +270,7 @@ Write `technical.json`:
       "price_vs_ma200": "above", "ma20_vs_ma50": "above",
       "pattern": "bullish_aligned"
     },
-    "source": "[API: 01_price_data, historical.sma_20/sma_50] [Calc: close > sma_20 > sma_50 → bullish_aligned]"
+    "source": "[API: 01_price_data, historical.sma_20/sma_50] [Calc: price > sma_20 > sma_50 → bullish_aligned]"
   },
   "momentum": {
     "macd": {"value": 1.23, "signal": 0.98, "histogram": 0.25,
@@ -244,19 +288,21 @@ Write `technical.json`:
   },
   "structure": {
     "support_levels": [
-      {"price": 162.50, "type": "ma50", "strength": "strong"},
-      {"price": 155.00, "type": "prior_low", "strength": "moderate"}],
+      {"price": 161.80, "type": "swing_low", "strength": "strong"},
+      {"price": 155.00, "type": "gap_edge", "strength": "moderate"}],
     "resistance_levels": [
       {"price": 178.50, "type": "week_52_high", "strength": "strong"}],
-    "distance_to_support_pct": -3.2,
-    "distance_to_resistance_pct": 5.8,
+    "dynamic_levels": [
+      {"price": 162.50, "type": "ma50"}, {"price": 160.85, "type": "atr_stop_1x"}],
+    "distance_to_support_pct": -1.5,
+    "distance_to_resistance_pct": 8.6,
     "source": "[API: 01_price_data, historical.daily] [Calc: distance_to_support_pct = (nearest_support - close) / close]"
   },
   "volume": {
-    "recent_vs_avg": 1.15, "volume_ratio_5d_20d": 1.08,
+    "recent_vs_avg": 1.15, "volume_ratio_5d_20d": 1.18,
     "obv_trend": "rising",
     "price_volume_relationship": "bullish_confirmation",
-    "trend_confirmation": true,
+    "trend_confirmation": "confirms",
     "interpretation": "Volume above average, OBV rising — uptrend has participation",
     "source": "[API: indicators.json, volume]"
   },
@@ -265,8 +311,8 @@ Write `technical.json`:
     "reasoning": "Bullish MA alignment, healthy momentum, volume confirms.",
     "caution_flags": [],
     "technical_levels": {
-      "entry_zone": {"low": 162.50, "high": 165.00, "basis": "MA50 support zone"},
-      "stop_reference": {"price": 159.05, "basis": "MA50 minus 1x ATR"},
+      "entry_zone": {"low": 161.80, "high": 165.00, "basis": "above swing-low support"},
+      "stop_reference": {"price": 160.85, "basis": "1x ATR below price (dynamic)"},
       "breakout_level": {"price": 178.50, "basis": "52-week high"}
     }
   },
@@ -290,9 +336,8 @@ figure you computed is `[Calc:]` with the formula shown. In addition:
   (`[Calc: indicators.json]`) is NOT a Calc tag: values read from an artifact
   are tagged `[API: <file>, <field>]`; reserve `[Calc: ...]` for arithmetic
   you actually performed.
-- Use pre-computed `indicators.json` values — do not re-derive MACD, RSI, etc.
-- Every support/resistance level must cite its data source
-- Volume interpretation is mandatory — always state confirm or contradict
+- Volume interpretation is mandatory — always state `trend_confirmation`
+  (`mixed`, naming the label, when it is `neutral` / `insufficient_data`)
 - Do not compress into a single timing_strength score; present the full picture
 - Do not make buy/sell recommendations; present observations for downstream agents
 - Handle missing data gracefully: if `sma_50` is absent, note it and adjust accordingly

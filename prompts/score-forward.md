@@ -29,9 +29,12 @@ This dimension's methodology REQUIRES current external information
    outlet + url + access-date:
    `[WebSearch: <outlet>, <url>, accessed <YYYY-MM-DD>]` — the url is the
    actual page consulted (http/https, no whitespace; percent-encode any
-   comma in it), the access date is today's run date. Multiple sources →
-   multiple tags. Bare `[WebSearch: outlet]` tags fail the runtime
-   validator and abort the run.
+   comma in it), the access date is today's run date. The outlet is the
+   publisher's name only — a publication vintage may follow it
+   (`Statista {CURRENT_YEAR}`), but no article title and no comma (`Reuters`, not
+   `Reuters, Inc.`: the validator ends the outlet at the first comma). One
+   space after each comma. Multiple sources → multiple tags. Bare
+   `[WebSearch: outlet]` tags fail the runtime validator and abort the run.
 
 ## Dimensions
 
@@ -49,22 +52,35 @@ Analyze:
 - Beat/miss history (8 quarters minimum) — look for the PATTERN, not just stats.
   **Data reality:** `07_earnings.json` carries only the LATEST report, not a
   history array. Its `surprise_eps_pct` and `surprise_revenue_pct` name their
-  own basis; use them. `surprise_pct` is a deprecated alias of the EPS figure
+  own metric (EPS or revenue); use them, once the EPS basis is matched
+  (below). `surprise_pct` is a deprecated alias of the EPS figure
   kept for older artifacts — it sits between the revenue keys and reads as the
   revenue surprise, which is how five of six tickers were misread in one run
   (RKLB: 48.56% EPS quoted as a 1.05% revenue beat). Never read `surprise_pct`
-  as a revenue number. Build the history from WebSearch (bound tags) and/or by
-  comparing `06_analyst_estimates` vs actuals in `02_financial_data`; if you
+  as a revenue number. Build the history from WebSearch (bound tags). Do not pair
+  `06_analyst_estimates` with `02_financial_data` actuals: `06` holds forward
+  periods with no EPS basis label, and `02` EPS is GAAP. If you
   cannot ground ≥4 quarters, say "beat/miss history data-limited (N quarters)"
   and reduce the weight of this signal — never fabricate quarters.
+  Consensus differs by vendor and EPS basis (MSFT Q2 FY26: $3.97 LSEG vs
+  $3.88–3.92 Zacks). Use ONE named consensus source and ONE basis for every
+  quarter — the basis the company headlines (adjusted when it reports
+  non-GAAP) — and record both in each `beat_miss_history` row. Never compare a
+  GAAP actual with an adjusted estimate. `07_earnings` carries no basis label:
+  match its actual against the company's release to learn its basis.
 - Estimate revision trend — are analysts raising or cutting?
   **Data reality:** `06_analyst_estimates.json` is a POINT-IN-TIME snapshot
-  (no revision timestamps, no high/low spread). Revision direction must come
+  with no revision timestamps. Some rows carry `*_low` / `*_high`: that is
+  dispersion, never a revision. Rows carry no as-of date and no EPS basis
+  label (GAAP vs non-GAAP varies by ticker), and a row's `net_income` can
+  equal its `ebit` — do not read it as an independent net-income estimate.
+  Revision direction must come
   from WebSearch (bound tags); absent that, mark the revision trend `unknown`
   — unknown must not tilt the score as if it were neutral.
   **The LEVEL can be stale too, and there is no timestamp to tell you.**
   Before quoting a forward estimate, sanity-check it against the two things
-  you can see: the latest reported actual in `02_financial_data`, and the
+  you can see: the latest reported actual in `02_financial_data` (revenue;
+  EPS only once its basis matches the estimate's), and the
   company's own guidance (WebSearch, bound tag). Measured misses in one run:
   RKLB's next-quarter revenue estimate was $217.0M — BELOW the $234.1M it had
   already reported and the $250M guidance floor; BE's was $871.9M against a
@@ -135,7 +151,12 @@ Analyze:
 - **Capital allocation**: Are they good stewards of shareholder capital?
   (buybacks at reasonable valuations, disciplined M&A, sensible CapEx)
 - **Transparency**: Do they acknowledge problems honestly, or spin narratives?
-- **Insider alignment**: Skin in the game (ownership), compensation structure
+- **Insider alignment**: Skin in the game (ownership), compensation structure.
+  Recent insider trades are in `04_insider_data.json`. Read each row's
+  `transaction_type`: a tax-withholding row carries no view. The feed has no
+  10b5-1 flag, so an unlabelled sale is not evidence of a discretionary one.
+  A file whose `trades` list is empty or missing is `unknown`, not neutral —
+  the fetch writes an empty list when the feed failed.
 - **Strategic consistency**: Are they pivoting too often, or staying the course?
 
 Use filing quotes. "Management said X in Q{QUARTER} {CURRENT_YEAR} 10-Q, and Y actually happened"
@@ -185,7 +206,10 @@ Identify and assess:
 - M&A activity (acquirer or target)
 
 For each catalyst:
-- Date or expected timeframe (MUST come from API or WebSearch, never memory)
+- Date or expected timeframe (MUST come from API or WebSearch, never memory).
+  Leave out events whose date (or window) ended before `today_et`, today's
+  date in US Eastern time as the dispatch gives it (not your own clock): a
+  past event is evidence for a sub-score, not a catalyst.
 - Date precision — be honest about what you actually know:
   - `confirmed`: **the issuer or the exchange itself has published this exact
     date** — a company IR events page, a press release, an 8-K, an exchange
@@ -208,6 +232,14 @@ For each catalyst:
     they need, so this rule buys honesty of provenance, not a different
     branch: an `estimated` date you are unsure of costs nothing, a
     `confirmed` one you invented costs the reader their check.
+- Date format: `YYYY-MM-DD` only when the day itself is known. For a window,
+  write the window with `date_precision: approximate`: `YYYY-MM`, `YYYY-Qn`,
+  `YYYY-H1`, `YYYY-H2`, `YYYY` or `YYYY-YYYY`. A window is a CALENDAR period,
+  because pruning reads it as one: convert a fiscal period to the calendar
+  period that contains its last day (a fiscal H2 that ends in June is the
+  calendar H1; a fiscal Q4 of November-January is the calendar Q1). Never
+  turn a window into a day
+  (its midpoint or last day) — downstream reads a day as a real date.
 - The forward **earnings** date comes from WebSearch (earnings calendar /
   company IR); `06_analyst_estimates` `fiscal_period` is the quarter-END
   (≈weeks before the report), so cite it only as corroboration, never as the
@@ -244,14 +276,14 @@ Write a JSON file with this structure:
       "data_points": [],
       "interpretation": "",
       "beat_miss_history": [
-        {"quarter": "Q? 20XX", "estimate": 0.00, "actual": 0.00, "surprise_eps_pct": 0.0}
+        {"quarter": "Q? 20XX", "estimate": 0.00, "actual": 0.00, "surprise_eps_pct": 0.0, "eps_basis": "adjusted", "consensus_source": "LSEG", "source": "[WebSearch: <outlet>, <url>, accessed <YYYY-MM-DD>]"}
       ]
     },
     "guidance_quality": {
       "data_points": [],
       "interpretation": "",
       "guidance_available": true,
-      "guidance_track_record": "conservative"  // conservative | accurate | aggressive | unavailable
+      "guidance_track_record": "conservative"
     },
     "management_credibility": {
       "data_points": [],
@@ -265,15 +297,23 @@ Write a JSON file with this structure:
       "data_points": [],
       "interpretation": "",
       "calendar": [
-        {"event": "Next earnings", "date": "YYYY-MM-DD", "date_precision": "confirmed", "impact": "high", "direction": "uncertain", "source": "[WebSearch: company IR earnings calendar, https://ir.example.com/events, accessed <YYYY-MM-DD>] [API: 06_analyst_estimates, fiscal_period quarter-end]"},
-        {"event": "Contract / partnership / product catalyst", "date": "YYYY-MM-DD", "date_precision": "estimated", "impact": "medium", "direction": "positive", "source": "[API: 03_company_news, Reuters product-launch headline]"}
+        {"event": "Next earnings", "date": "YYYY-MM-DD", "date_precision": "confirmed", "impact": "high", "direction": "uncertain", "source": "[WebSearch: Company IR, https://ir.example.com/events, accessed <YYYY-MM-DD>] [API: 06_analyst_estimates, fiscal_period quarter-end]"},
+        {"event": "Contract / partnership / product catalyst", "date": "YYYY-MM-DD", "date_precision": "estimated", "impact": "medium", "direction": "positive", "source": "[API: 03_company_news, Reuters product-launch headline]"},
+        {"event": "Product launch the company dates only as a half-year", "date": "YYYY-H2", "date_precision": "approximate", "impact": "medium", "direction": "positive", "source": "[WebSearch: Company IR, https://ir.example.com/news, accessed <YYYY-MM-DD>]"}
       ]
     }
   },
-  "red_flags": [],
+  "red_flags": [
+    "Specific problem with its evidence [Filing: 10-Q]"
+  ],
   "key_insight": "One sentence: the single most forward-looking signal about this company"
 }
 ```
+
+`red_flags` is a list of strings, each ending in its source tag; `[]` when none.
+
+`guidance_track_record` is one of conservative | accurate | aggressive |
+unavailable. The file must parse as plain JSON — no comments.
 
 ## Critical Rules
 
@@ -281,8 +321,11 @@ Source tagging follows `.claude/rules/anti-hallucination.md`, which a subagent o
 another host may not have loaded. Its core: the only tag kinds are `[API: <file>, <field>]`,
 `[WebSearch: <outlet>, <url>, accessed <YYYY-MM-DD>]`, `[Filing: <form>]` and
 `[Calc: <formula>]`, and the validator rejects any other (`[News:]`, `[Derived:]`, ...); a
-figure you computed is `[Calc:]` with the formula shown. In addition:
+figure you computed is `[Calc:]` with the formula shown. Each citation gets its own
+bracket — never put a WebSearch citation inside another tag or two sources in one
+bracket; write adjacent tags instead. In addition:
 
+- Write every string in English, whatever `output_language` says.
 - Compute `overall` as weighted average: `sum(score × weight) / 100`
 - Management quotes must include filing source (e.g., "Q{QUARTER} {CURRENT_YEAR} 10-Q")
 - News-sourced catalysts (contract wins, partnerships, product launches) are

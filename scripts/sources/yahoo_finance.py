@@ -1443,6 +1443,22 @@ def yfinance_fill_company_info(  # adapter-helper-ok: fill helper; DL3 decides w
                 existing_company[api_field] = val
                 summary["fields_filled"] += 1
 
+    # company_type is derived from country, so a country this fill supplied
+    # must reach it (RKLB 20261210: `country_unknown` beside a filled
+    # "United States"). Only the unknown-country state is re-derived; a
+    # classification made from a provider country is left alone.
+    _ct = existing_company.get("company_type")
+    if (isinstance(_ct, dict) and _ct.get("is_foreign") is None
+            and existing_company.get("country")):
+        from scripts.sources.financial_datasets import company_type_from_facts
+        _rebuilt = company_type_from_facts(
+            existing_company.get("category"), existing_company.get("country"),
+            existing_company.get("exchange"))
+        _rebuilt.pop("currency_warning")   # not country-derived; keep prior
+        _rebuilt["detection_source"] = (
+            _rebuilt["detection_source"] + ["country_from_yfinance"])
+        existing_company["company_type"] = {**_ct, **_rebuilt}
+
     # Rebuild company_type if lost during error-payload rebuild
     if "company_type" not in existing_company:
         raw_is_adr = existing_company.get("is_adr", False)

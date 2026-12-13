@@ -130,10 +130,20 @@ def strip_html_tags(html: str) -> str:
     stripper.feed(html)
     text = ''.join(stripper.result)
 
-    # Clean up excessive whitespace while preserving line structure
-    text = re.sub(r'[ \t]+', ' ', text)           # Collapse horizontal whitespace
+    # Clean up excessive whitespace while preserving line structure. Trim
+    # each line BEFORE collapsing blank runs: an &nbsp;-only line
+    # (convert_charrefs makes it U+00A0) is not empty until trimmed, so the
+    # old order left runs of "blank" lines the collapse could not see (MSFT
+    # 10-K Item 7: 4,854 of 6,425 lines blank; feedback 2026-12-11).
+    # A CR is horizontal space, never a line break: as a break, a lone CR
+    # inside a cell put an in-table cross-reference at a line start, where
+    # the Item extractor took it for the section (codex review pr19-gate).
+    # U+00A0 is trimmed at line edges but not collapsed inside a line: a
+    # '.&nbsp; ' gap is the two-character sentence break
+    # format_filing_content splits on (code review PR #19).
+    text = re.sub(r'[ \t\r]+', ' ', text)          # Collapse horizontal whitespace
+    text = '\n'.join(line.strip(' \xa0') for line in text.split('\n'))  # Trim every line
     text = re.sub(r'\n{3,}', '\n\n', text)         # Max 2 consecutive newlines
-    text = re.sub(r'\n +', '\n', text)              # Remove leading spaces on lines
     return text.strip()
 
 
@@ -208,30 +218,47 @@ def extract_filing_structure(content: str, formatted_content: str) -> dict:
         'Business Strategy', 'Capital Expenditures',
     ]
 
+    # A section is a HEADING line: short, and not a sentence. A sentence
+    # naming a title ("Refer to Risk Factors (Part I, Item 1A ...).",
+    # "... adversely affect our results of operations.") is a cross-
+    # reference. `line` and `char_pos` both point at the matched line of
+    # the formatted content (the file written to disk); char_pos used to be
+    # the FIRST mention anywhere, which also drove the sort, so the list
+    # came out of order (feedback 2026-12-11 MSFT).
+    # A line LED by a title (title, then a non-word character, any case)
+    # is also a heading: format_filing_content puts each marker of a
+    # one-line API item at a line start, followed by its first sentence
+    # (code review PR #19). Up to the base's 200-char limit only, so every
+    # accepted line is one the pre-PR rule accepted too.
     lines = formatted_content.split('\n')
     found_sections = set()
-    content_lower_for_sections = content.lower()  # compute once, not per-match
+    offset = 0
 
     for i, line in enumerate(lines):
-        line_lower = line.lower().strip()
-        if len(line) > 200:
+        line_start = offset
+        offset += len(line) + 1
+        stripped = line.strip()
+        if len(stripped) > 200:
             continue
+        is_heading = not (len(stripped) > 120
+                          or stripped.endswith(('.', ';', ',', ':')))
+        line_lower = stripped.lower()
         for pat in section_patterns:
             pat_lower = pat.lower()
-            if pat_lower in line_lower and pat_lower not in found_sections:
-                char_pos = content_lower_for_sections.find(pat_lower)
-                if char_pos >= 0:
-                    result["sections"].append({
-                        "title": pat,
-                        "line": i + 1,
-                        "char_pos": char_pos,
-                    })
-                    found_sections.add(pat_lower)
+            if pat_lower in found_sections:
+                continue
+            led = (line_lower.startswith(pat_lower)
+                   and not line_lower[len(pat_lower):][:1].isalnum())
+            if led or (is_heading and pat_lower in line_lower):
+                result["sections"].append({
+                    "title": pat,
+                    "line": i + 1,
+                    "char_pos": line_start,
+                })
+                found_sections.add(pat_lower)
                 break
 
-    result["sections"] = sorted(
-        result["sections"], key=lambda x: x["char_pos"],
-    )[:15]
+    result["sections"] = result["sections"][:15]
 
     # 2. Keyword counting
     content_lower = content.lower()
@@ -263,57 +290,27 @@ def extract_filing_structure(content: str, formatted_content: str) -> dict:
 # Revenue note extraction
 # ---------------------------------------------------------------------------
 
-def extract_revenue_notes(content: str, filing_type: str = "10-K") -> str:
-    """Extract revenue disaggregation notes from Financial Statements.
+# A revenue note names revenue repeatedly (headings, line items, totals).
+# Measured over the 84 stored *_revenue_notes.md extracts: 9 carry 0-2
+# mentions in the body; 8 of them hold another section (an equity note, a
+# stock-comp table, an ASU paragraph, leases, contingencies) and the 9th is
+# SNDK's 10-K "Note 4. Revenues", which holds no disaggregation. Residual:
+# MSFT's two extracts (an OpenAI related-party paragraph) carry 3 and pass.
+_MIN_REVENUE_MENTIONS = 3
 
-    Searches for Note Q / revenue disaggregation content:
-    - Revenue by customer grouping
-    - Revenue by geography
-    - Customer concentration (>10%)
+# Accepted residual (owner decision 2026-12-12): a note worded only as
+# "net sales" is refused -- it reads as unavailable, or a later candidate
+# with three revenue mentions (an equity note) wins. Counting "net sales"
+# let an ASU paragraph or an equity note pass instead (codex review
+# pr19-gate5). Neither shape occurs in the 108 stored extracts.
+_REVENUE_WORD = re.compile(r'\brevenues?\b', re.IGNORECASE)
 
-    Returns extracted content (typically 2-10KB) or empty string.
-    """
-    if not content or len(content) < 1000:
-        return ""
+# Bounds the candidate scan over a <=100k-char item.
+_MAX_REVENUE_NOTE_CANDIDATES = 25
 
-    content_lower = content.lower()
 
-    extraction_markers = [
-        r'disaggregation\s+of\s+revenue',
-        r'revenue\s+from\s+contracts\s+with\s+customers',
-        r'(?:note|footnote)\s+\w+[\s\-–—.:]+revenue[s]?\s',
-        r'\n\s*(?:\d+|[a-z]|[A-Z])[\s.)]+\s*Revenue[s]?\s*\n',
-    ]
-
-    start_pos = -1
-    for pattern in extraction_markers:
-        match = re.search(pattern, content_lower)
-        if match:
-            search_start = max(0, match.start() - 200)
-            preceding = content[search_start:match.start()]
-            note_header = re.search(
-                r'(?:Note|FOOTNOTE)\s+\w+', preceding, re.IGNORECASE,
-            )
-            if note_header:
-                start_pos = search_start + note_header.start()
-            else:
-                start_pos = match.start()
-            break
-
-    if start_pos < 0:
-        revenue_table_patterns = [
-            r'(?:civil|national\s+security|commercial|government).*?\$[\d,]+',
-            r'(?:united\s+states|europe|asia|domestic|international).*?\$[\d,]+',
-        ]
-        for pattern in revenue_table_patterns:
-            match = re.search(pattern, content_lower)
-            if match:
-                start_pos = max(0, match.start() - 500)
-                break
-
-    if start_pos < 0:
-        return ""
-
+def _revenue_note_window(content: str, start_pos: int) -> tuple:
+    """(end_pos, text) of the note that starts at start_pos."""
     search_from = start_pos + 500
     end_patterns = [
         r'\n\s*(?:Note|FOOTNOTE)\s+\w+[\s\-–—.:]+(?!revenue)',
@@ -333,16 +330,92 @@ def extract_revenue_notes(content: str, filing_type: str = "10-K") -> str:
     max_extract = 15000
     if end_pos - start_pos > max_extract:
         end_pos = start_pos + max_extract
+    return end_pos, content[start_pos:end_pos].strip()
 
-    extracted = content[start_pos:end_pos].strip()
 
-    if len(extracted) < 200:
+def extract_revenue_notes(content: str, filing_type: str = "10-K") -> str:
+    """Extract revenue disaggregation notes from Financial Statements.
+
+    Searches for Note Q / revenue disaggregation content:
+    - Revenue by customer grouping
+    - Revenue by geography
+    - Customer concentration (>10%)
+
+    Every start-marker match is a candidate, in marker order; the first
+    whose extract names revenue at least _MIN_REVENUE_MENTIONS times wins.
+    First-match-wins returned a stock-comp table (TXG 10-K), an equity note
+    (RKLB 10-Q) and an ASU paragraph (RBRK 10-Q) as "revenue notes", and the
+    run reported them available (feedback 2026-12-09 / 2026-12-11).
+
+    Returns extracted content (typically 2-10KB), or an empty string when
+    no candidate names revenue _MIN_REVENUE_MENTIONS times (see the
+    accepted residual at _REVENUE_WORD).
+    """
+    if not content or len(content) < 1000:
         return ""
 
-    header = f"# Revenue Disaggregation Notes (Extracted from {filing_type})\n"
-    header += f"# Extraction: chars {start_pos}-{end_pos} of {len(content)} total\n\n"
+    content_lower = content.lower()
 
-    return header + extracted
+    # Patterns run on content_lower, so they must be lowercase: the
+    # numbered-heading one carried `Revenue` and never matched, losing
+    # IRDM's "9. Revenue" note (feedback 2026-12-11). Its number and title
+    # share one line (spaces, tabs, U+00A0; CRLF from API text; the line
+    # may open the text) and the number has at most two digits: an iXBRL
+    # year header cell ("2024") above the "Revenue" row is no note heading
+    # (code review PR #19).
+    extraction_markers = [
+        r'disaggregation\s+of\s+revenue',
+        r'revenue\s+from\s+contracts\s+with\s+customers',
+        r'(?:note|footnote)\s+\w+[\s\-–—.:]+revenue[s]?\s',
+        r'(?:\A|\n)[ \t\xa0]*(?:\d{1,2}|[a-z])[ \t\xa0.)]+revenue[s]?[ \t\xa0\r]*(?=\n)',
+    ]
+
+    starts = []
+    for pattern in extraction_markers:
+        for match in re.finditer(pattern, content_lower):
+            search_start = max(0, match.start() - 200)
+            preceding = content[search_start:match.start()]
+            note_header = re.search(
+                r'(?:Note|FOOTNOTE)\s+\w+', preceding, re.IGNORECASE,
+            )
+            if note_header:
+                starts.append(search_start + note_header.start())
+            else:
+                starts.append(match.start())
+
+    revenue_table_patterns = [
+        r'(?:civil|national\s+security|commercial|government).*?\$[\d,]+',
+        r'(?:united\s+states|europe|asia|domestic|international).*?\$[\d,]+',
+    ]
+    for pattern in revenue_table_patterns:
+        match = re.search(pattern, content_lower)
+        if match:
+            starts.append(max(0, match.start() - 500))
+            break
+
+    seen = set()
+    for start_pos in starts:
+        if start_pos in seen:
+            continue
+        seen.add(start_pos)
+        if len(seen) > _MAX_REVENUE_NOTE_CANDIDATES:
+            break
+        end_pos, extracted = _revenue_note_window(content, start_pos)
+        # Whole words only, matched on the original text with the
+        # characters on both sides of the window visible: the window can
+        # start or end inside a word, and a cut "nonrevenue" / "revenues",
+        # or "revenueless", is no revenue mention (codex review
+        # pr19-gate3/4). Over the 108 stored extracts no gate result moves.
+        mentions = sum(
+            1 for m in _REVENUE_WORD.finditer(
+                content, start_pos, min(len(content), end_pos + 1))
+            if m.end() <= end_pos)
+        if len(extracted) >= 200 and mentions >= _MIN_REVENUE_MENTIONS:
+            header = f"# Revenue Disaggregation Notes (Extracted from {filing_type})\n"
+            header += f"# Extraction: chars {start_pos}-{end_pos} of {len(content)} total\n\n"
+            return header + extracted
+
+    return ""
 
 
 # ---------------------------------------------------------------------------

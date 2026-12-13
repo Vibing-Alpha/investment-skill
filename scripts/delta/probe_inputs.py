@@ -234,28 +234,35 @@ def _latest_earnings_period(earnings_data: dict) -> Optional[str]:
 
     Handles the canonical single-dict `earnings` shape AND a list-of-records
     shape; tolerant of error payloads (string / missing / non-dict). Returns
-    None when no usable report_period is present. (An earlier version read a
+    None when no usable date is present. (An earlier version read a
     phantom `releases` list that the real artifact never carries.)
+
+    A record whose quarter is unknown (FMP with no usable calendar row:
+    `report_period` None) falls back to its `announcement_date` — the value
+    the FMP fallback wrote before 2026-12-11, and still a lag signal, since a
+    release trails its quarter-end by 22-46 days (STATEMENTS_LAG_DAYS).
     """
     if not isinstance(earnings_data, dict):
         return None
     ear = earnings_data.get("earnings")
+    records = [ear] if isinstance(ear, dict) else ear if isinstance(ear, list) else []
     periods = []
-    if isinstance(ear, dict):
-        rp = ear.get("report_period")
+    for r in records:
+        if not isinstance(r, dict):
+            continue
+        rp = r.get("report_period")
+        if not _is_iso_day(rp):
+            rp = r.get("announcement_date")
         if _is_iso_day(rp):
             periods.append(rp)
-    elif isinstance(ear, list):
-        for r in ear:
-            if isinstance(r, dict) and _is_iso_day(r.get("report_period")):
-                periods.append(r["report_period"])
     return max(periods) if periods else None
 
 
 # 07 more than this many days past 02's latest statement period means the
 # statements lag a quarter the issuer has already reported. Measured on the
-# local corpus (54 runs, 2026-11-11): same quarter = 22-46 days (FMP writes
-# the announcement date; FDS writes the quarter-end, i.e. 0), one quarter
+# local corpus (54 runs, 2026-11-11): same quarter = 22-46 days (the FMP
+# fallback then wrote the announcement date; FDS writes the quarter-end, i.e.
+# 0 — and so has FMP since 2026-12-11), one quarter
 # behind = 104-197 days; a lagging 02 under FDS's quarter-end form is ~91.
 # A false positive costs one extra `full` run; a miss carries a pre-print
 # score forward.
@@ -298,7 +305,8 @@ def _new_quarter_since_prior(report_dir: Path, prior_dir: Optional[Path]) -> boo
 
     **Why 02-only (CRDO 2026-05-28 source-drift fix).** 07_earnings.report_period
     is NOT source-stable: Financial Datasets emits the fiscal quarter-END date,
-    the FMP fallback emits the ANNOUNCEMENT date. So a cross-run 07 `!=` fires
+    the FMP fallback emitted the ANNOUNCEMENT date until 2026-12-11 (quarter-end
+    since; prior runs still hold the old form). So a cross-run 07 `!=` fires
     SPURIOUSLY whenever the 07 source flips (e.g. FDS→fmp_fallback) for the SAME
     quarter — the original (last-turn) version ORed a 07 comparison in and hit
     exactly this on CRDO (02 unchanged at 2026-01-31, but 07 drifted 2026-01-31→
@@ -425,7 +433,9 @@ def build_bq_tier_inputs(
     )
     # Source-drift guard (CRDO 2026-05-28). 07_earnings.report_period is NOT
     # source-stable: Financial Datasets emits the fiscal quarter-END date, the
-    # FMP fallback emits the ANNOUNCEMENT date. So when the 07 source flips
+    # FMP fallback emitted the ANNOUNCEMENT date until 2026-12-11 (quarter-end
+    # since; prior runs keep the old form, so the first run after the change
+    # is one more flip). So when the 07 source flips
     # between two runs (e.g. FDS→fmp_fallback), report_period changes
     # representation for the SAME quarter and the cross-run `!=` fires a SPURIOUS
     # new_earnings_release → a wasteful `full` re-score. The source-stable

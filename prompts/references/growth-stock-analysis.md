@@ -28,6 +28,9 @@ Four weighted signals, each read off a different basis:
 | High SBC ratio | SBC / revenue > 15% | the latest aligned income↔cash_flow quarter pair, SBC de-cumulated from YTD | 1.0 |
 | High cash ratio | > 40% | (cash + current investments) / total assets on the latest balance sheet | 0.5 |
 
+In `growth_mode.trigger_signals`, name a signal by the detector's key:
+`negative_net_income`, `high_gross_margin`, `high_sbc_ratio`, `high_cash_ratio`.
+
 The gross-margin signal reads the provider's snapshot, which can lag the
 statements — check `data_quality.snapshot_period_alignment` in
 `02_financial_data.json` before treating that trigger as current.
@@ -171,11 +174,20 @@ cash (not used in operations) dilutes the denominator.
 ```
 Step 1: Minimum operating cash
   Min_Cash = (G&A + S&M) × 1.25
-  (12 months of operating expenses + 25% safety buffer)
+  (12 months of operating expenses + 25% safety buffer;
+   use SG&A when the statements report only the combined line)
 
 Step 2: Adjusted invested capital
   Excess_Cash = Total_Cash - Min_Cash
   Adjusted_IC = Working_Capital - Excess_Cash + Net_PPE
+  Working_Capital = current assets - (current liabilities - current_debt)
+  (exclude current debt: a convertible moving into current liabilities in
+   its final year otherwise shrinks IC and distorts the trend — NET's
+   2026 notes sat there at 2025-09-30 and were settled a year later.
+   Add back only a current_debt that is no larger than current
+   liabilities and passes score-fundamental's impossible-debt check; when
+   it fails or a field is missing, leave that period's Core ROIC out and
+   say why)
 
 Step 3: Core business ROIC
   Core_ROIC = FCF / Adjusted_IC
@@ -215,7 +227,7 @@ fundamental score JSON:
 {
   "growth_mode": {
     "enabled": true,
-    "trigger_signals": ["net_income_negative", "gross_margin_above_50", "sbc_above_15"],
+    "trigger_signals": ["negative_net_income", "high_gross_margin", "high_sbc_ratio"],
     "unit_economics": {
       "arpu": {"value": 15.2, "trend": "rising", "source": "[Filing: 10-K FY2025]"},
       "cac": {"value": 45.0, "trend": "declining", "source": "[Calc: S&M / net new users]"},

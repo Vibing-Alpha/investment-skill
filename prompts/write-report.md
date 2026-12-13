@@ -185,7 +185,7 @@ Three required elements, in this order, separated by blank lines (no `###`):
    | 现价 / 52w 区间 | $663.46 / $342.72–674.84 | 距高点 +1.7% 🥇 |
    | BQ 总分 (基/前/行) | 7.8 (7.65/7.35/8.5) | 行业维度最强 |
    | 公允区间 (熊/基/牛) | $297 / $471 / $584 | 牛市仍低于现价 |
-   | ER / MaxDD / CE | −34% / −55.2% / −0.62 | 概率加权 ~$438 |
+   | ER / MaxDD / CE | −34% / −55.2% / −34% | 概率加权 ~$438 |
    | EV/Rev (TTM) | 33.9x | 同业中位 9.57x 🥈 |
    ```
 4. **核心张力** — 2-3 sentences naming the report's organizing tension
@@ -381,7 +381,11 @@ Write to `reports/{TICKER}/{DATE}/report.md` in `output_language` from
 
 Title: `# {Company} ({TICKER}) 投资分析报告` + a single metadata line:
 
-> *分析日期 YYYY-MM-DD · 现价 \$XXX · BQ X.X/10 · {watchlist_recommendation} · 估值 {stance} · 择时 {entry_favorability} · ER ±XX% · CE ±X.XX*
+> *分析日期 YYYY-MM-DD · 现价 \$XXX · BQ X.X/10 · {watchlist_recommendation} · 估值 {stance} · 择时 {entry_favorability} · ER ±XX% · CE {ce}*
+
+CE is a ratio when ER > 0. When ER <= 0, write the ER itself with a `%` as
+the CE, never the stored CE: a thesis written before CE = ER for ER <= 0
+stored ER/|max_downside| there.
 
 Evidence references stay light and human ("BQ 行业维度 / Q4 财报 / 10-K Item
 1") — full source tags live in the JSON.

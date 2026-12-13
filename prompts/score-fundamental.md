@@ -12,8 +12,8 @@ stock price or valuation — only the business itself.
 Its load-bearing rule is cyclical normalization (§4): for a cyclical name, score
 through-cycle earning power, not the trailing peak or trough — this is what most
 changes the fundamental score. It also carries guardrails for which D/E basis to
-use (interest-bearing `total_debt/equity`, NOT the total-liabilities
-`metrics_snapshot.debt_to_equity` label), poisoned/null capital-efficiency ratios
+use (interest-bearing `total_debt/equity`, NOT `metrics_snapshot.debt_to_equity`,
+whose basis varies by ticker), poisoned/null capital-efficiency ratios
 alongside a negative-PP&E anomaly, and GAAP-vs-non-GAAP EPS divergence.
 
 ## Dimensions
@@ -29,6 +29,10 @@ Analyze along three axes:
   split), the fallback can return quarterly ones. When the latest 10-Q revenue
   notes (`05_filing_10q_revenue_notes.md`) name different segments, use the
   newer disclosure by date and say which one you used.
+  Rows sharing one `(fiscal_period, dimension)` can mix several breakdowns
+  (segment, product/service, timing of recognition) or carry a subtotal: RKLB
+  FY2025 `product` rows summed to 3.0x revenue. Before summing or computing a
+  share, use ONE breakdown whose rows add to total revenue, and say which.
 - **End markets**: Who are the customers? (enterprise, consumer, government, etc.)
 - **Geography**: Revenue split by region. Concentration risk?
 
@@ -79,6 +83,13 @@ Acquisition-fueled or one-time growth destroys value when it stops.
 Analyze:
 - Revenue growth rate and acceleration/deceleration (quarterly trend)
 - EPS growth vs revenue growth — is growth flowing to the bottom line?
+  When GAAP EPS growth includes one-time or non-operating items (equity-method
+  gains, divestitures) that a source confirms, score a growth measure that
+  item does not touch (usually operating income) and show the GAAP figure
+  beside it, each with its tag; if no such measure is comparable across the
+  periods, say so. Do not cite
+  `metrics_snapshot.peg_ratio` then: it is built on that
+  GAAP growth (MSFT: PEG 0.64 on +36% GAAP EPS growth vs +20% operating income).
 - Organic vs acquisition-driven growth
 - Revenue concentration risk (top customer dependency, informed by Revenue Structure)
 - Growth consistency — steady compounding vs lumpy/cyclical
@@ -108,6 +119,15 @@ Analyze:
 - Cash runway (especially important for pre-profit companies)
 - Debt maturity profile — any near-term refinancing risk?
 - Goodwill as % of total assets (>25% is a red flag — potential impairment risk)
+- Leases: the data carries no lease liabilities — `total_debt` excludes them,
+  and `capital_expenditure` is cash PP&E purchases only, so assets acquired
+  under finance leases appear in no field (MSFT: ~$7.4B in one quarter).
+  Where leases are material (data centers, stores, fleets), state the leverage
+  and FCF caveat in `data_quality_caveats`. Read the lease note when the
+  filing extracts you are given contain it; quote a lease amount only from
+  that note, cited `[Filing: 10-K]` / `[Filing: 10-Q]`. When they do not
+  contain it, say so and make no lease adjustment; the other leverage rules
+  in this prompt still apply.
 
 Scoring anchors:
 - 9-10: Net cash, minimal debt, fortress balance sheet
@@ -319,15 +339,68 @@ determined — treat it as unverified, not as zero.
 (S-1/A and the like) sitting beside periodic filings, duplicate
 `fiscal_period` labels, or mixed label formats. A field's jump across such a
 boundary may be a line-item mapping shift rather than a business event
-(SPCX: `deferred_revenue` 13,236M → 7,977M while `deposit_liabilities` went
-null → 14,286M — the deferred-revenue "collapse" was not real). Do not build
+(SPCX, Financial Datasets rows: `deferred_revenue` 13,236M → 7,977M while
+`deposit_liabilities` went null → 14,286M — the deferred-revenue "collapse"
+was not real; the FMP fallback carries recast values). Do not build
 a growth rate across a boundary without verifying it against the filing and
 saying so, and key every quarter by `report_period`, never by
 `fiscal_period`.
 
+**`statement_basis_coverage`** — per family, how many rows the
+`statement_basis_boundaries` checks could not read: `rows_without_form_type`
+(a registration-statement row cannot be told from a periodic one) and
+`rows_without_filer_cik` (a predecessor entity's row cannot be told from the
+current registrant's). A non-zero count means an empty
+`statement_basis_boundaries` is NOT evidence those rows are clean — they were
+not checked. FMP-fallback rows carry no `form_type` at all. A
+`filer_entity_change` entry in `statement_basis_boundaries` means rows from
+two SEC registrants share the ticker. Check the filings for which it is. A
+predecessor company (SAIL: rows from before its re-IPO beside the current
+company's) is excluded — use the current registrant's rows and say which you
+excluded; a filer with null dates has no dated rows, so confirm the current
+CIK from the latest filing. The same business under a new or co-registrant
+CIK (holding-company reorganization, redomicile, combined parent and
+operating-partnership filing) keeps all its rows. If you cannot tell which,
+treat trends across the filers as `unknown`.
+
+**`net_income_bridge_gaps`** — quarters where `operating_income +
+nonoperating_income_expense - income_tax_expense` does not reach
+`net_income` by more than 20% of revenue or operating income, whichever is
+larger (quarterly rows only). Net income carries an item its
+components do not show — usually a one-time gain or loss, sometimes a row
+that does not tie at all. Before quoting ROE, net margin, EPS growth, P/E,
+PEG, the earnings surprise or any `metrics_snapshot` earnings ratio for that
+quarter, find the item in the filing; scoring follows
+`references/scoring-calibration.md` §5. The bridge cannot see an item booked
+inside `nonoperating_income_expense` itself — §5 says how to check that line.
+
+**`net_income_bridge_coverage`** — `rows_unchecked` counts the dated
+income-statement rows the bridge did not compute: rows not known to be
+quarterly, rows without
+positive revenue, a missing or unusable component (FMP-fallback rows carry no
+`nonoperating_income_expense`), or mixed-currency rows. A non-zero count — or no such key, in an older
+artifact — means an empty `net_income_bridge_gaps` is NOT evidence those
+rows tie.
+
+**`debt_field_dropouts`** — `total_debt` was non-zero and is null on the
+latest row(s). An empty list is NOT evidence the debt is still reported: the
+check asserts nothing where rows conflict (two registrants or two values on
+one date, a predecessor's CIK), so read a null latest `total_debt` yourself
+either way. A null is not zero: do not compute net cash, leverage or EV as
+if the debt were repaid. Take the debt from the filing (`[Filing:]`) or mark
+leverage `unknown`; `latest_unallocated_liabilities` is the part of
+`total_liabilities` the provider placed in neither current nor non-current
+liabilities (PL: 449.5M, its convertible), computed from the registrant's own
+rows on the latest date when it has any; null when it cannot be computed or
+those rows disagree — unknown, not zero.
+
 **`undateable_rows`** — per family, how many rows carry a `report_period`
-that will not parse. Those rows are excluded from the two checks above
-(a row that cannot be dated cannot be ordered), so a non-zero count means
+that will not parse. Those rows are excluded from every dated check above —
+signs, snapshot lag, the net-income bridge, debt dropouts (a row that cannot
+be dated cannot be ordered), and from `duplicate_fiscal_period_label`;
+`filer_entity_change`, `non_periodic_form_type`,
+`mixed_fiscal_period_label_format` and `statement_basis_coverage` still count
+them. A non-zero count means
 the evidence above covers less than the whole series. Say so, and do not
 build a trend across a family with undateable rows without checking them.
 
@@ -372,10 +445,18 @@ Write a JSON file with this structure:
     "balance_sheet": { "data_points": [], "interpretation": "", "comparison_anchor": "" },
     "cash_flow": { "data_points": [], "interpretation": "", "comparison_anchor": "" }
   },
-  "red_flags": [],
+  "data_quality_caveats": [
+    "What you distrusted or excluded, and why [API: 02_financial_data, data_quality]"
+  ],
+  "red_flags": [
+    "Specific problem with its evidence [API: 02_financial_data, cash_flows]"
+  ],
   "key_insight": "One sentence: the single most important thing about this company's fundamentals"
 }
 ```
+
+`data_quality_caveats` and `red_flags` are lists of strings, each ending in its
+source tag; write `[]` when there are none.
 
 ## Critical Rules
 
@@ -383,8 +464,12 @@ Source tagging follows `.claude/rules/anti-hallucination.md`, which a subagent o
 another host may not have loaded. Its core: the only tag kinds are `[API: <file>, <field>]`,
 `[WebSearch: <outlet>, <url>, accessed <YYYY-MM-DD>]`, `[Filing: <form>]` and
 `[Calc: <formula>]`, and the validator rejects any other (`[News:]`, `[Derived:]`, ...); a
-figure you computed is `[Calc:]` with the formula shown. In addition:
+figure you computed is `[Calc:]` with the formula shown. Each citation gets its own
+bracket — never put a WebSearch citation inside another tag or two sources in one
+bracket; write adjacent tags: `[Calc: a / b = c, from 02_financial_data, <field>]
+[WebSearch: <outlet>, <url>, accessed <YYYY-MM-DD>]`. In addition:
 
+- Write every string in English, whatever `output_language` says.
 - Compute `overall` as weighted average: `sum(score × weight) / 100`
 - Each sub-score must include at least one comparison anchor (historical, peer, or industry)
 - Before writing a universal characterization of an enumerated series
@@ -394,6 +479,9 @@ figure you computed is `[Calc:]` with the formula shown. In addition:
   WebSearch-sourced claim must use the bound tag form
   `[WebSearch: <outlet>, <url>, accessed <YYYY-MM-DD>]` (real search behind it —
   the runtime validator rejects bare `[WebSearch: outlet]` tags on fresh runs).
+  The outlet is the publisher's name only, with no comma (`Reuters`, not
+  `Reuters, Inc.` — the validator ends the outlet at the first comma); one space
+  after each comma.
   If the host offers no WebSearch tool, OMIT the claim or use a Filing source —
   never fabricate a WebSearch citation from memory.
 - Do not reference or depend on the stock's current price for any scoring

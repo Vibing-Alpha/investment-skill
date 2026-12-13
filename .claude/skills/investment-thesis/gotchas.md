@@ -62,13 +62,13 @@ on invalid/null FCF. The fail-close classes:
   when a provider does not de-cumulate them the row's quarter KEY is still
   well-formed, so DL4 accepts it and summing the window double-counts earlier
   quarters. This is a DATA defect, not weak cash generation — do not read it
-  as such. The same run's `historical_multiples.json` will usually have
-  suppressed `ev_ebitda` for the same reason (check its `warnings`); report
-  the two omissions as one cause, not two gaps. FMP does not fix this.
+  as such. When `historical_multiples.json` also suppressed `ev_ebitda` for
+  it (check its `warnings`), report the two omissions as one cause. FMP does
+  not fix this.
 
 Action: emit the skipped `reverse_dcf` stub exactly as `prompts/evaluate-valuation.md`
-specifies (it gives the exact `reason` per case — `fcf_selection_reason` for the
-poor/null-FCF case, the error detail for the currency-error case) — do NOT
+specifies (its `reason` rule: the joined `errors` when `status == "error"`,
+otherwise `fcf_selection_reason`) — do NOT
 fabricate a successful DCF or hand-build the producer artifact. With DCF /
 2Y-self-history unavailable, fall back to peers + reconciled `metrics_snapshot` +
 forward consensus + scenario — these usually still yield a per-share fair value,

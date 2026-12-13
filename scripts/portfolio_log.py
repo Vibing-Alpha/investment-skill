@@ -1506,7 +1506,12 @@ def _render_md(log: Dict[str, Any],
             tgt = cur  # closing round-16: explicit null target (hold/skip) reads as unchanged, never 'None%' 
         ts = d.get("thesis_snapshot") or {}
         er = f"{ts.get('er')}%" if ts.get("er") is not None else "—"
-        ce = f"{ts.get('ce')}" if ts.get("ce") is not None else "—"
+        # CE is a ratio only when ER > 0; at ER <= 0 it is the ER itself, and a
+        # thesis written before that rule stored ER/|max_downside| there.
+        if ts.get("er") is not None and ts["er"] <= 0:
+            ce = "=ER"
+        else:
+            ce = f"{ts.get('ce')}" if ts.get("ce") is not None else "—"
         rationale_raw = d.get("rationale") or ""
         rationale_short = rationale_raw[:80] + ("…" if len(rationale_raw) > 80 else "")
         lines.append(

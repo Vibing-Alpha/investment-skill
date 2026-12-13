@@ -31,12 +31,12 @@ Look for these divergence patterns:
 
 | Pattern | Detection | Example |
 |---------|-----------|---------|
-| **Framework mismatch** | Normalized P/E vs trailing P/E differ by >1.8x | Market applies cyclical discount to potentially structural business |
-| **Growth expectation gap** | Reverse DCF implied growth vs BQ-supported growth differ by >30% relative | Market prices in less (or more) growth than evidence supports |
+| **Framework mismatch** | Mid-cycle (normalized) P/E vs trailing P/E differ by >1.8x — cyclicals only; GAAP vs non-GAAP is an accounting gap, not this | Market applies cyclical discount to potentially structural business |
+| **Growth expectation gap** | Reverse DCF implied FCF/share growth (10-year) vs the BQ-evidenced multi-year FCF or revenue growth differ by >30% relative | Market prices in less (or more) growth than evidence supports |
 | **Dimension split** | ANY two of the three BQ dimension scores (fundamental / forward / industry) differ by >1.5 points — name the axis and the direction | Transformation underway but not yet in financials; or a good business in a deteriorating industry |
-| **Smart money divergence** | Insider direction contradicts analyst consensus | Information asymmetry between those who operate vs those who model |
+| **Smart money divergence** | Insider direction (events `signals.insider_activity.net_direction`, known 10b5-1 sales already excluded) contradicts analyst consensus | Information asymmetry between those who operate vs those who model |
 | **Technical-fundamental disconnect** | BQ ≥ 7.5 but entry_favorability = strong_avoid (or vice versa) | Quality company in distressed price action — accumulation or value trap? |
-| **Peer valuation outlier** | Company multiple vs peer median deviates >50% without proportional fundamental premium | Possible mispricing relative to comparable businesses |
+| **Peer valuation outlier** | Company multiple vs peer median (n >= 3, the valuation rule) deviates >50% without proportional fundamental premium | Possible mispricing relative to comparable businesses |
 
 ### Scan Rules
 
@@ -53,7 +53,23 @@ Look for these divergence patterns:
 
 - Apply a significance threshold — only surface divergences where the
   magnitude is genuinely unusual, not just any difference.
-- Maximum 3 candidates. If more exist, rank by magnitude and novelty.
+- Name the exact fields compared and their periods in `divergence`. A
+  mechanical match whose numbers measure something else (a GAAP/non-GAAP gap,
+  one-year revenue growth against a 10-year FCF/share rate) is not a
+  candidate — say why in `scan_note`.
+- Read `bracket` in `data/reverse_dcf.json` and `medians_sample_size.<method>`
+  in `data/peer_multiples.json`. Only an `in_range` implied growth is a rate;
+  `above_upper_bound` is a floor and `below_lower_bound` a ceiling, which
+  support a growth-gap candidate only when the bound alone already clears the
+  30% gap in that direction. Only a median with n >= 3 and `medians_currency == "USD"` is a peer benchmark. A
+  missing file or field rules out only the pattern that needs it; say so in
+  `scan_note`.
+- Smart money: a consensus whose rating and median target point opposite ways
+  is mixed, not a direction to diverge from.
+- Candidates that rest on one underlying fact (e.g. "price far above
+  fundamentals" read through two lenses) are ONE candidate; name the
+  other lens inside it.
+- Maximum 3 candidates. If more exist, rank by `initial_strength`, then novelty.
 - For each candidate, state:
   - The divergence (what vs what)
   - Direction (bullish alpha or bearish alpha)
@@ -72,7 +88,7 @@ Look for these divergence patterns:
       "pattern": "framework_mismatch",
       "direction": "bullish",
       "initial_strength": "moderate",
-      "divergence": "Normalized P/E 27.9x vs trailing 17.3x (1.6x ratio)",
+      "divergence": "Normalized P/E 27.9x vs trailing 13.9x (2.0x ratio)",
       "hypothesis_seed": "Market applies cyclical discount but HBM contract structure may have changed the cycle"
     }
   ],
@@ -231,7 +247,10 @@ does not split the difference or hedge every statement.
    - `rejected` — Clear evidence against, no testable path to validation
 
 6. **Conditional valuation**: If hypothesis is correct, what is the
-   adjusted fair value range and ER/CE?
+   adjusted fair value range and ER/CE? Take `max_downside` from this run's
+   `investment_thesis.json`. If it or the conditional ER is missing, `ce` is
+   null whatever the ER; otherwise CE = ER/|max_downside| when ER > 0 and
+   CE = ER when ER <= 0 (the thesis rule).
 
 ### Verdict Output — alpha_verdict.json
 

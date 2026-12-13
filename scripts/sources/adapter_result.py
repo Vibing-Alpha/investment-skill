@@ -1059,6 +1059,7 @@ HTTP_INFRASTRUCTURE_ALLOWLIST: frozenset[tuple[str, str]] = frozenset({
     ("yahoo_finance", "fetch_yahoo_quote"),
     # Adapter-internal HTTP helper wrappers
     ("financial_datasets", "_make_request"),        # wraps common.make_request
+    ("financial_datasets", "_fd_get_paged"),        # follows next_page_url via _make_request
     ("financial_datasets", "_fetch_news_finnhub"),  # calls safe_urlopen
     ("sec_edgar", "_resolve_cik"),                  # direct http_get
 })

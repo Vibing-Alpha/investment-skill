@@ -222,14 +222,17 @@ Some API fields return 0-100 (e.g., `45.2` = 45.2%), others return
 decimals (e.g., `0.452`). Check if value > 1 (likely percentage) or
 < 1 (likely decimal) before using in calculations.
 
-### Metric Definition Ambiguity — `debt_to_equity` (total-liabilities basis)
+### Metric Definition Ambiguity — `debt_to_equity` (basis varies by ticker)
 > → Scoring action: `prompts/references/scoring-calibration.md` §Fundamental 1.
 
-`metrics_snapshot.debt_to_equity` is computed on a **total-liabilities**
-basis, NOT interest-bearing debt. The two diverge widely for companies
-carrying large non-debt liabilities (deferred tax, pensions, payables).
+`metrics_snapshot.debt_to_equity` states no basis, and the basis varies. On
+VSH and VRT it was the **total-liabilities** ratio; in the 12 stored
+2026-12 runs it equalled `total_debt / shareholders_equity` in 10 (MSFT
+0.08474) and matched neither ratio on `balance_sheets[0]` in 2. The two diverge widely for companies
+carrying large non-debt liabilities (deferred tax, pensions, payables), so
+compute both from `balance_sheets` rather than trusting the label.
 
-VSH (2026-04-04) example:
+VSH (2026-04-04) example of the total-liabilities basis:
 - `metrics_snapshot.debt_to_equity` = **1.028** ≈ `total_liabilities / shareholders_equity` (2186.7M / 2075.9M = 1.053)
 - but `total_debt / shareholders_equity` = **0.474** (983.1M / 2075.9M) — the interest-bearing leverage
 
@@ -300,9 +303,7 @@ in `prompts/references/scoring-calibration.md`). Data action: surface it as a
 synthesis caveat — flag the snapshot P/E / ROE / PEG as distorted, don't cite them
 as a quality signal — only when the item is filed, quantified, and genuinely
 non-recurring (don't back out ordinary operating weakness). Note: the dimension
-scoring agents read `scoring-calibration.md`, not this file, and it has no
-discrete-one-time normalization rule yet — so this stays a synthesis-level data
-caveat, not a scoring action.
+scoring agents read `scoring-calibration.md`, not this file; the scoring action is its §5 (discrete one-time items).
 
 ## Cross-Dimension
 

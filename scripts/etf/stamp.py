@@ -8,7 +8,10 @@ Three outcomes, and the model is only invoked for one of them:
                           The snapshot IS bound — the refusal is a claim
                           about a specific snapshot, and must stay re-checkable.
     thesis                eligible and ready. The model wrote it; every
-                          number in it is bound to a hashed artifact.
+                          evidence reference names a path in a hashed
+                          artifact, and an `API` value is compared with it
+                          (see `scripts.schemas.etf_thesis` for what is NOT
+                          checked).
 
 `analysis_readiness` and `entry_eligibility` are stamped by this producer,
 never by the model. A model that could write its own readiness could write
@@ -170,6 +173,21 @@ _FRACTION_FIELDS = frozenset({
 })
 # Fields large enough that the digits past the decimal are noise.
 _MONEY_FIELDS = frozenset({"avg_dollar_volume_usd", "aum_usd"})
+# Already-percent fields whose name does not END in `_pct` (the price-
+# structure block puts `pct_` first). Listed, not prefix-matched:
+# `bollinger.pct_b` is a ratio, and a `pct_` rule would give it a `%`.
+_PERCENT_FIELDS = frozenset({"pct_vs_prior_high_close", "pct_off_trough",
+                             "pct_retraced"})
+# Differences of two percent returns (scripts/macro.py relative strength).
+_PP_FIELDS = frozenset({"rs_vs_spy_3m", "rs_vs_qqq_3m"})
+# Evidence labels start at these detectors: their leaves (`run`, `status`)
+# repeat across detectors and windows.
+_HOLD_BLOCKS = frozenset({"breakout_hold", "ma_hold", "cluster_hold"})
+# Rates are stored in percent at 3 decimals (scripts/macro.py) and quoted in
+# 0.125 steps, so `.2f` would print a rate nobody set (4.125 -> 4.12). Shown
+# as stored; the 10y-5y spread is a difference of percents.
+_RATE_UNITS = {"fed_funds": "%", "us_10y": "%", "us_5y": "%",
+               "spread_10y_5y": " pp"}
 
 
 def _no_false_zero(value: float, suffix: str) -> str:
@@ -196,6 +214,8 @@ def _display(field_path: str, value):
     binding would turn every cited number into a mismatch.
     """
     leaf = field_path.rsplit(".", 1)[-1]
+    if isinstance(value, list):
+        return ", ".join(str(v) for v in value) if value else "none"
     if not isinstance(value, (int, float)) or isinstance(value, bool):
         return value
     if leaf in _FRACTION_FIELDS:
@@ -205,10 +225,22 @@ def _display(field_path: str, value):
             if abs(value) >= scale:
                 return f"${value / scale:.2f}{unit}"
         return f"${value:,.2f}"
-    if leaf.endswith("_pct"):
+    if leaf in _PP_FIELDS:
+        return _no_false_zero(value, " pp")
+    if field_path.startswith("rates.") and leaf in _RATE_UNITS:
+        return f"{value:.15g}{_RATE_UNITS[leaf]}"
+    if leaf.endswith("_pct") or leaf in _PERCENT_FIELDS:
         return _no_false_zero(value, "%")
     # Everything else keeps two decimals unless it is already shorter.
     return _no_false_zero(value, "")
+
+
+def _calc_display(value):
+    """A Calc value is shown as written, at full precision and with no unit:
+    its unit is the formula's, which the line prints beside it."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return f"{value:.15g}"
+    return value
 
 
 def _evidence_lines(heading: str, refs) -> list:
@@ -221,10 +253,19 @@ def _evidence_lines(heading: str, refs) -> list:
         return []
     out = [f"### {heading}", ""]
     for ref in refs:
-        leaf = ref["field_path"].rsplit(".", 1)[-1]
+        parts = ref["field_path"].split(".")
+        # A hold leaf (`run`, `status`) repeats across detectors and windows:
+        # label it from the detector on (`ma_hold.ma20.run`).
+        start = next((i for i, p in enumerate(parts) if p in _HOLD_BLOCKS), len(parts) - 1)
+        label = ".".join(parts[start:])
         formula = ref.get("formula")
         note = f" — {formula}" if formula else ""
-        out.append(f"- `{leaf}` = {_display(ref['field_path'], ref['value'])}{note}")
+        # A Calc value is the model's result in its formula's unit, not the
+        # stored value at field_path (only API values are compared), so the
+        # cited field's unit would mislabel it.
+        shown = (_display(ref["field_path"], ref["value"])
+                 if ref.get("source_kind") != "Calc" else _calc_display(ref["value"]))
+        out.append(f"- `{label}` = {shown}{note}")
     out.append("")
     return out
 
@@ -234,10 +275,16 @@ def render_markdown(doc: Mapping[str, Any]) -> str:
     JSON already says and adds no judgement of its own."""
     lines = [f"# {doc['ticker']} — ETF thesis ({doc['as_of']})", ""]
     if "refusal_kind" in doc:
-        lines += [f"**No thesis written.** ({doc['refusal_kind']})", ""]
-        if doc["entry_reasons"]:
+        # The header says WHY: "(ineligible)" alone read as "the fund is
+        # unqualified" for a fund that was only not yet owner-approved.
+        reasons = (doc["entry_reasons"] if doc["refusal_kind"] == "ineligible"
+                   else doc["analysis_reasons"])
+        why = f": {', '.join(reasons)}" if reasons else ""
+        lines += [f"**No thesis written.** ({doc['refusal_kind']}{why})", ""]
+        # The list the header already names is not repeated below it.
+        if doc["entry_reasons"] and doc["entry_reasons"] is not reasons:
             lines.append("Eligibility: " + ", ".join(doc["entry_reasons"]))
-        if doc["analysis_reasons"]:
+        if doc["analysis_reasons"] and doc["analysis_reasons"] is not reasons:
             lines.append("Analysis: " + ", ".join(doc["analysis_reasons"]))
         held = doc.get("held_exit_context")
         if held:

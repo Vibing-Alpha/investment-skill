@@ -167,7 +167,7 @@ Step 1 (re-run the Step 1 block first if this is a new session — it is
 idempotent):
 
 ```bash
-ROOT=/substitute/the/concrete/path/echoed/by/step-1   # from "stock-v7: setup ROOT=..."
+ROOT="/substitute/the/concrete/path/echoed/by/step-1"   # from "stock-v7: setup ROOT=..."
 cd "$ROOT" || exit 1
 PYBIN="$PWD/.venv/bin/python"; [ -x "$PYBIN" ] || PYBIN="$PWD/.venv/Scripts/python.exe"; [ -x "$PYBIN" ] || PYBIN=python3
 "$PYBIN" -m scripts.distribute bootstrap --confirm
@@ -181,3 +181,31 @@ Cowork — it lives in the clone, i.e. the mount), and writes `~/.stock-v7-home`
 On non-zero exit: show the user its stderr (what is missing/invalid) and
 STOP. On success, tell the user setup is complete and to try
 `/score-business AAPL`.
+
+## Troubleshooting
+
+- **A fetch reports `unauthorized` (HTTP 401 / 402 / 403):** the provider
+  rejected that key (or its plan). Check the matching key in `<ROOT>/.env`
+  (`FINANCIAL_DATASETS_API_KEY`, `FMP_API_KEY`, `FINNHUB_API_KEY`). A variable
+  of the same name exported in the environment wins over `.env` — unset it if
+  it holds an old key. Then re-test the FDS and FMP keys (this does not test
+  Finnhub):
+
+  ```bash
+  ROOT="/substitute/the/concrete/path/echoed/by/step-1"
+  cd "$ROOT" || exit 1
+  PYBIN="$PWD/.venv/bin/python"; [ -x "$PYBIN" ] || PYBIN="$PWD/.venv/Scripts/python.exe"; [ -x "$PYBIN" ] || PYBIN=python3
+  "$PYBIN" -m scripts.distribute doctor --deep
+  ```
+- **`multiple stock-v7 roots hold a portfolio-state.yaml`** (e.g. a dev clone
+  and a usage clone on one machine): this is the single-root guard working —
+  one machine, one portfolio. Keep `portfolio-state.yaml` in the ONE clone
+  that holds your real portfolio, move it out of the other, and run confirm
+  in the clone that keeps it. Setting `STOCK_V7_HOME` does not lift this
+  refusal: confirm also checks the root recorded in `~/.stock-v7-home`.
+- **After setup, `git status` lists `.agents/skills/…` or
+  `plugins/stock-v7-skills/skills/…` as deleted** (setup on v1.25.0 or
+  earlier replaced the published copies with symlinks, which blocks
+  `update apply`): run
+  `git -C "<ROOT>" checkout -- .agents/skills plugins/stock-v7-skills/skills`
+  with the concrete ROOT from Step 1, then update.

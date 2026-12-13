@@ -30,10 +30,16 @@ those two files, it does not go in the thesis.
 
 ## Every number must bind
 
-A number you write is checked against the artifact it came from. The loader
-re-reads the field and compares, so a plausible-looking number that is not the
-one on disk fails the run — this is deliberate, and it is the only thing
-separating an argument from a fluent guess.
+An `API` number you write is checked against the artifact it came from. The
+loader re-reads the field and compares, so a plausible-looking number that is
+not the one on disk fails the run — this is deliberate, and it is the only
+thing separating an argument from a fluent guess.
+
+Know where that check stops. The loader confirms that every cited path exists
+and that a `Calc` shows a formula; it does not recompute the formula, does not
+compare a condition's `statement` with its `threshold`, and holds no list of
+citable fields. Those three rest on you, so prefer an `API` reference whenever
+the artifact already carries the number.
 
 Two ways to bind, and they are for different kinds of claim:
 
@@ -52,7 +58,8 @@ Two ways to bind, and they are for different kinds of claim:
 
 `source_kind` is `API` when you read the value, `Calc` when you computed it —
 and a `Calc` reference must show its `formula`, naming every operand by the
-artifact field path it came from.
+artifact field path it came from. Check the arithmetic yourself: the `value`
+you write beside a formula is published as written.
 
 **Forward-looking** — something that has not happened yet. Use a
 `forward_condition`, which names the field to WATCH rather than a value to
@@ -72,13 +79,17 @@ check now:
 The `threshold` is your decision boundary, not a measurement, and the number
 in `statement` must equal it. A statement saying "above 12%" beside a
 threshold of `0.10` is two different rules, and the one that fires is not the
-one anyone read.
+one anyone read. Nothing machine-checks this — the threshold is what fires —
+so write the statement FROM the threshold and re-read the pair before you
+finish.
 
 ## The technical indicator fields you may cite
 
-Exactly these, and no others. Citing a field outside this list fails the run,
-because the producer does not emit it and a reader would have no way to check
-your claim:
+Cite only these. The loader does not hold this list: it refuses a path that
+does not resolve and an `API` value that differs from the file, so an off-list
+path that happens to exist would still load. The list is what keeps every
+citation on a field whose meaning this prompt defines; a field the producer
+does not emit is refused as unresolvable:
 
 `macd.macd_line`, `macd.signal_line`, `macd.histogram`, `macd.crossover`,
 `macd.hist_trend`, `macd.zero_side`, `bollinger.upper`, `bollinger.middle`,
@@ -118,7 +129,24 @@ you meant the moving average):
 `high_water_drawdown.trough_date`, `high_water_drawdown.depth_pct`,
 `high_water_drawdown.pct_off_trough`, `high_water_drawdown.pct_retraced`,
 `high_water_drawdown.sessions_since_trough`, `moving_averages.ma20`,
-`moving_averages.ma50`, `moving_averages.ma200`.
+`moving_averages.ma50`, `moving_averages.ma200`, `breakout_hold.status`,
+`breakout_hold.breakout_session`, `breakout_hold.breakout_level`,
+`breakout_hold.consecutive_market_sessions_above`,
+`breakout_hold.reclaim_session_volume_ratio`, `ma_hold.ma20.status`,
+`ma_hold.ma20.run`, `ma_hold.ma50.status`, `ma_hold.ma50.run`,
+`ma_hold.ma200.status`, `ma_hold.ma200.run`, `cluster_hold.status`,
+`cluster_hold.run`, `cluster_hold.missing_windows`,
+`cluster_hold.reclaim_session_volume_ratio`.
+
+The three hold blocks are computed, never counted by eye.
+`breakout_hold` is a breakout still surviving above its frozen
+`breakout_level` today — the anchor session itself can be that breakout
+(`breakout_session` = the anchor, one session above). It is a separate fact
+from `closing_high_status`, which only says whether the anchor session
+printed a new high; with `status: active` the level is a structural support
+you can name and watch.
+`ma_hold.<maN>.run` and `cluster_hold.run` count consecutive completed
+sessions closing above that moving average, or above all of 20/50/200 at once.
 
 Plus one indicator leaf outside the guaranteed list above:
 `volume.price_volume_relationship`, which classifies whether a move carried
@@ -133,7 +161,27 @@ these classes of null:
    `no_active_drawdown` — the fund is at its own high, and that status IS the
    finding.
 2. `moving_averages.ma200` on a fund younger than 200 sessions.
-3. **A window with an interior hole** (`missing_sessions` non-empty,
+3. The hold blocks outside their measured state: `breakout_hold`'s
+   `consecutive_market_sessions_above` and `reclaim_session_volume_ratio` are
+   null unless `status` is `active` (`none` means no breakout survives within
+   the gap-free history the detector reads — after an interior hole that is
+   only the tail past the hole, and a breakout on the tail's first session is
+   not seen either, so it proves nothing about an older breakout),
+   and a `run` is null unless that leg's `status` is `available`. None of
+   these `unavailable` states means the hold failed. A `cluster_hold` with a
+   non-empty `missing_windows` has too short a gap-free closing history for
+   those windows — the fund's age only when `inception_proven` is true and no
+   session is missing, otherwise possibly a vendor gap (class 4 below); with
+   an EMPTY `missing_windows` its run is not contiguous to the anchor (a
+   missing session inside it). An `ma_hold` leg carries no `missing_windows`
+   and cannot tell those two causes apart. An `unavailable` `breakout_hold`
+   either names a `breakout_level` whose hold is not contiguous to the anchor,
+   or carries null (a survivor too early in an unproven history to qualify);
+   in neither case is there a confirmed support. A
+   `reclaim_session_volume_ratio` can be null even in the measured state
+   (`breakout_hold` `active`, `cluster_hold` `available`), when no reclaim
+   session or its volume is provable.
+4. **A window with an interior hole** (`missing_sessions` non-empty,
    `lookback_complete: false` while `lookback_span_covered: true`) — the vendor
    served no close for one or more sessions inside the year. There, `bars_total`
    is the history that exists and `bars_available` is only the gap-free tail the
@@ -182,8 +230,8 @@ boundary still carries. No leg is exempt.
 
 `volume.price_volume_relationship` degrades on its own and reads
 `insufficient_data` on a fund with many zero-volume sessions. Cite a field
-only where it holds an actual value: a null cited as a number fails the run,
-and an absence is not evidence of anything.
+only where it holds an actual value: a null cited as a number in an `API`
+reference fails the run, and an absence is not evidence of anything.
 
 ## What you write
 
@@ -217,7 +265,9 @@ answer for a fund you cannot place.
 ### `technical_timing`
 
 `assessment` is one of `favorable`, `neutral`, `unfavorable`, `unknown`, and
-every observation you cite resolves to a scalar in the list above. `unknown`
+every observation you cite resolves to a scalar in the list above — the
+exceptions are the two lists in it, `cluster_hold.missing_windows` and
+`missing_sessions`, which you cite whole. `unknown`
 is the honest answer when the indicators disagree — a forced call reads as
 conviction the evidence does not carry.
 

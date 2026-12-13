@@ -105,7 +105,9 @@ layout. Both obey the SAME data-fidelity contract above.
 ### Single-stock layout (`VM.kind === "ticker"`) — sections (adapt to what's `available`)
 
 1. **Verdict header** — ticker (as `code`), as_of date, a conviction badge (high/medium/low),
-   and the three headline figures: expected return %, max downside %, capital efficiency. Use a
+   and the three headline figures: expected return %, max downside %, capital efficiency (a
+   ratio when ER > 0; when ER <= 0 show the ER itself as a percent, never the stored CE, which
+   an older thesis holds as ER/|max_downside|). Use a
    neutral semantic color for the badge (success/warning/danger), not decorative.
 2. **Business quality** — overall score prominent; fundamental/forward/industry as a small bar
    chart with the weights labeled; key strengths and key risks as two short lists.

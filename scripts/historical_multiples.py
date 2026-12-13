@@ -33,7 +33,7 @@ from scripts.schemas.quarter_window import (
     SkippedWindow,
     attested_ytd_basis,
     cumulative_detection_ran,
-    detect_cumulative_cash_flow,
+    cumulative_flagged_periods,
     iter_aligned_quarter_windows,
 )
 from scripts.sources.fx_rates import SUPPORTED_FX_CURRENCIES
@@ -53,6 +53,7 @@ from scripts.sources.fx_rates import SUPPORTED_FX_CURRENCIES
 _ABSURD_MULTIPLE_CAP = 10_000
 
 
+
 def _parse_date(s: str) -> datetime:
     """Parse YYYY-MM-DD date string."""
     return datetime.strptime(s, "%Y-%m-%d")
@@ -61,8 +62,8 @@ def _parse_date(s: str) -> datetime:
 @dataclass(frozen=True)
 class PriceAnchor:
     price: float
-    anchor_date: str   # YYYY-MM-DD of the chosen bar
-    lag_days: int      # bar.time - target_date (always >= 0 in v1)
+    anchor_date: str   # YYYY-MM-DD of the chosen bar's CLOSE (see below)
+    lag_days: int      # anchor_date - target_date (>= 0; may exceed max_lag_days by <= 4)
     price_basis: str = "raw_close"  # raw_close | adjclose_fallback
 
 
@@ -75,8 +76,9 @@ def forward_anchor_price(
     """Anchor a price lookup to the FIRST weekly bar at or after target_date.
 
     DL4 invariant 5: NO backward-skewed picks. A weekly bar dated 2026-03-15
-    against a target_date of 2026-03-22 is NEVER used. Returned anchor
-    satisfies anchor_date >= target_date AND lag_days <= max_lag_days.
+    against a target_date of 2026-03-22 is NEVER used. `max_lag_days`
+    bounds the chosen bar's LABEL; `lag_days` measures the close it carries
+    (below), so it can exceed `max_lag_days` by up to four days.
 
     Price basis (probe 1B): prefer the raw `close`, adjclose only as a
     fallback for legacy bars that lost the raw close. Verified data
@@ -91,6 +93,19 @@ def forward_anchor_price(
     that bar. Raw close is the dividend-honest choice on the same split
     basis. `price_basis` on the anchor discloses which path produced the
     price.
+
+    `anchor_date` is the date of the CLOSE, not the bar label. A weekly bar
+    is labelled with its week start (Monday) and carries the week's last
+    close (PANW 20261209: label 2026-11-23, close 366.76 = the 2026-11-27
+    close; reporting the label understated lag_days by 4). The close date is
+    taken as the label's Friday, capped at the newest bar label in the
+    series (the in-progress bar is labelled with its last trade date). A
+    Friday market holiday makes it one trading day late, never early. The
+    newest bar's close date cannot be known from weekly data: a completed
+    newest week still carries its Monday label, so its anchor_date (and
+    lag_days) can read up to 4 days early there.
+    Forward-only selection still runs on the label, so the chosen close is
+    never before target_date.
     """
     if not weekly_bars:
         return None
@@ -113,6 +128,7 @@ def forward_anchor_price(
     # whole quarter even when a valid bar sat a few days later inside
     # max_lag_days.
     candidates: list[tuple[int, Mapping]] = []
+    newest_label = None
     for bar in weekly_bars:
         if not isinstance(bar, Mapping):
             continue
@@ -128,6 +144,8 @@ def forward_anchor_price(
             bar_date = _parse_date(bar_time)
         except (ValueError, TypeError):
             continue
+        if newest_label is None or bar_date > newest_label:
+            newest_label = bar_date
         lag = (bar_date - target).days
         if lag < 0:
             continue  # forward search — skip pre-target bars
@@ -136,7 +154,7 @@ def forward_anchor_price(
         candidates.append((lag, bar))
     candidates.sort(key=lambda t: t[0])
 
-    for best_lag, best_bar in candidates:
+    for _lag, best_bar in candidates:
         # Probe 1B: prefer the RAW close. The multiples pair this price with
         # AS-REPORTED period shares/equity/TTM income — the same vintage the
         # raw close trades on. `adjclose` is back-adjusted for LATER splits
@@ -167,10 +185,13 @@ def forward_anchor_price(
                 continue
         if not math.isfinite(price_val):
             continue
+        label = _parse_date(best_bar["time"])
+        close_date = min(
+            label + timedelta(days=max(0, 4 - label.weekday())), newest_label)
         return PriceAnchor(
             price=float(price_val),
-            anchor_date=best_bar["time"],
-            lag_days=best_lag,
+            anchor_date=close_date.strftime("%Y-%m-%d"),
+            lag_days=(close_date - target).days,
             price_basis=price_basis,
         )
     return None
@@ -244,10 +265,8 @@ def _share_basis_break(windows) -> Optional[tuple]:
     ordered = []
     for w in windows:
         anchor = w[3]
-        value = anchor.balance_row.get("outstanding_shares")
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            continue
-        if not math.isfinite(value) or value <= 0:
+        value = _positive_or_none(anchor.balance_row.get("outstanding_shares"))
+        if value is None:
             continue
         # Adjacency is over the anchors that HAVE a share count. A window
         # whose count is unusable is skipped for the multiples anyway, so
@@ -273,11 +292,814 @@ def _share_basis_break(windows) -> Optional[tuple]:
 def _positive_or_none(value) -> Optional[float]:
     """Finite, strictly-positive float, else None. Bool is rejected, not
     coerced — `float(True) == 1.0` would manufacture a ratio."""
+    value = _finite_or_none(value)
+    return value if value is not None and value > 0 else None
+
+
+def _provider_ev_cash_basis(snapshot: Mapping, balance_row: Mapping,
+                            *, fx_converted: bool = False) -> str:
+    """Which net-debt basis reproduces the provider's snapshot EV.
+
+    ``enterprise_value - market_cap`` from the snapshot is compared with the
+    anchor balance row's ``total_debt - cash_and_equivalents`` ("cash_only")
+    and with ``... - current_investments`` ("cash_plus_short_term_
+    investments"); neither, or an input missing, is "unverified". The
+    provider EV is read, never recomputed. A null debt stays unverified —
+    the provider may treat it as 0, this producer does not. Both formulas
+    matching (investments inside the tolerance), or investments missing,
+    establishes neither — except investments of exactly 0, where the two
+    bases are the same number. After a
+    DL3c conversion the balance row is USD while a non-USD provider snapshot
+    is in the statement currency, so nothing is compared.
+
+    NET 20261209: snapshot EV 127,766M = cap + debt - cash exactly, while the
+    band nets cash + short-term investments; current_from_api.ev_revenue
+    46.75 sat ~1.15 turns above the band's basis with nothing saying so.
+    """
+    ev = _finite_or_none(snapshot.get("enterprise_value"))
+    cap = _finite_or_none(snapshot.get("market_cap"))
+    debt = _finite_or_none(balance_row.get("total_debt"))
+    cash = _finite_or_none(balance_row.get("cash_and_equivalents"))
+    investments = _finite_or_none(balance_row.get("current_investments"))
+    if (fx_converted or ev is None or cap is None or debt is None
+            or cash is None or investments is None):
+        return "unverified"
+    implied_net_debt = ev - cap
+    tolerance = max(1.0, 1e-6 * abs(cap))
+    cash_only = abs(implied_net_debt - (debt - cash)) <= tolerance
+    with_investments = (
+        abs(implied_net_debt - (debt - cash - investments)) <= tolerance)
+    if cash_only != with_investments:
+        return "cash_only" if cash_only else "cash_plus_short_term_investments"
+    if cash_only and investments == 0:
+        # Zero investments: the two bases are the same number.
+        return "cash_plus_short_term_investments"
+    return "unverified"
+
+
+def _finite_or_none(value) -> Optional[float]:
+    """Finite float (any sign), else None; bool rejected, and an int too
+    large for a float (valid JSON) is None rather than an OverflowError."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if not math.isfinite(value) or value <= 0:
+    try:
+        value = float(value)
+    except OverflowError:
         return None
-    return float(value)
+    return value if math.isfinite(value) else None
+
+
+def _num(v):
+    # None → 0 (legitimate absence). Numeric finite → numeric.
+    # Bool rejected (Python bool is int subclass but not a financial value).
+    # NaN / Inf rejected so they don't propagate into TTM sums (ISS-038
+    # fresh-loop4).
+    if v is None or isinstance(v, bool):
+        return 0
+    if not isinstance(v, (int, float)):
+        return 0
+    try:
+        return v if math.isfinite(float(v)) else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _is_type_drift(v) -> bool:
+    # Post-impl ISS-005 (fresh-loop1): non-None non-numeric values
+    # (most commonly numeric strings like "5000000000" from yfinance
+    # cache corruption or mixed JSON encoding) are type drift from the
+    # upstream contract. Pre-fix `_num()` silently coerced them to 0,
+    # which made `enterprise_value = market_cap + 0 - 0`, `pe`, `ev/*`
+    # all silently understate or omit without surfacing the data
+    # quality problem. Skip the window with a recorded reason instead.
+    # `None` is treated as legitimate absence (sparse field) and not
+    # flagged as drift.
+    # Post-impl ISS-038 (fresh-loop4): also flag NaN / Inf floats as
+    # type drift. Pre-fix `float("nan")` passed isinstance(float) check
+    # and propagated into TTM sums (`sum([1.0, 2.0, NaN, 3.0]) = NaN`),
+    # silently poisoning every multiple downstream.
+    if v is None:
+        return False
+    if isinstance(v, bool):
+        return True
+    if not isinstance(v, (int, float)):
+        return True
+    try:
+        return not math.isfinite(float(v))
+    except (TypeError, ValueError, OverflowError):
+        return True
+
+
+def _drift_label(v) -> str:
+    """Name a drifted value by its type, never by its content: the skip
+    detail and the warnings reach the valuation prompt, and vendor text
+    must not. A non-finite float adds its value (nan / inf)."""
+    return type(v).__name__ + (f" {v}" if isinstance(v, float) else "")
+
+
+@dataclass(frozen=True)
+class _WindowResult:
+    """What one aligned window contributes. Exactly one of `skip` / `entry`
+    is set. The other fields are the band-level disclosures the window
+    recorded BEFORE any skip point it reached, so a skipped window keeps
+    contributing what it already recorded (plan 2026-12-12 step 2)."""
+    period_key: str
+    skip: Optional[dict]            # the skipped_windows entry
+    entry: Optional[dict]           # the quarterly_detail entry
+    cumulative_unchecked: bool
+    negative_equity: bool
+    cumulative_cf_suppressed: bool
+    fragile_notes: tuple            # in emission order
+    absent_causes: Optional[dict]   # None = never reached that point
+    weighted_shares: bool
+    ev_ci_included: Optional[bool]  # None = no EV multiple emitted
+    investments_drift: Optional[str]  # type of a drifted current_investments
+
+
+def _process_window(w, *, weekly, cumulative_rows, _fx_converted,
+                    _basis_break) -> _WindowResult:
+    """Price one aligned 4-quarter window — the per-window body of
+    compute_historical_multiples, moved verbatim except that each
+    accumulator write became a local flag and each `continue` a return."""
+    cumulative_unchecked = False
+    negative_equity = False
+    cumulative_cf_suppressed = False
+    fragile_notes: list = []
+    absent = None
+    weighted_shares = False
+    ev_ci_included = None
+    investments_drift = None
+
+    def _result(skip=None, entry=None) -> _WindowResult:
+        return _WindowResult(
+            period_key=period_key, skip=skip, entry=entry,
+            cumulative_unchecked=cumulative_unchecked,
+            negative_equity=negative_equity,
+            cumulative_cf_suppressed=cumulative_cf_suppressed,
+            fragile_notes=tuple(fragile_notes),
+            absent_causes=absent,
+            weighted_shares=weighted_shares,
+            ev_ci_included=ev_ci_included,
+            investments_drift=investments_drift,
+        )
+
+    anchor_q = w[3]
+    period_key = anchor_q.report_period
+
+    # Separate two different concepts:
+    #   period_key        — index into balance sheets / identity of the quarter
+    #   target_date_str   — the date we look up price at (must NOT precede filing_date)
+    # fresh-loop2-cycle2 C2B-HIGH-1: knowledge-date completeness requires
+    # max(filing_date across income / cash_flow / balance). Pre-fix the
+    # anchor used only income.filing_date — but the income statement
+    # can be filed BEFORE balance/CF in a multi-document filing chain
+    # (e.g. earnings release filed first, 10-Q with balance amended
+    # later). Anchoring against the earliest of the three permits
+    # look-ahead bias: the market did not yet know the balance/CF
+    # numbers at income.filing_date.
+    candidate_filings: list[str] = []
+    for q in w:
+        for row in (q.income_row, q.cash_flow_row, q.balance_row):
+            fd = row.get("filing_date")
+            if isinstance(fd, str) and fd:
+                try:
+                    _parse_date(fd)
+                    candidate_filings.append(fd)
+                except (ValueError, TypeError):
+                    # malformed filing_date — ignore this one,
+                    # other rows may still carry a valid date
+                    pass
+    filing_date = max(candidate_filings) if candidate_filings else None
+    target_date_str = None
+    target_source = None
+    if filing_date:
+        target_date_str = filing_date
+        target_source = "max_filing_date_across_statements"
+    if target_date_str is None:
+        # Fallback: typical 45-day quarterly filing lag — still better than
+        # anchoring on report_period (which gives the market clairvoyance).
+        # fresh-loop2-cycle2 C2B-HIGH-2 partial mitigation: the true fix
+        # requires the upstream fetch script to populate filing_date
+        # on income/cash_flow/balance rows. Until then, the rp+45d
+        # heuristic estimates the knowledge date with a documented
+        # bias: typically OK for 10-Q (filed within 45d) but too
+        # aggressive for 10-K (filed 60-90d after fiscal year end).
+        # Distinct target_source tag flags that consumers should
+        # discount confidence on these windows.
+        try:
+            rp_dt = _parse_date(period_key)
+            target_date_str = (rp_dt + timedelta(days=45)).strftime("%Y-%m-%d")
+            target_source = "report_period_plus_45d_estimated"
+        except ValueError:
+            target_date_str = period_key
+            target_source = "report_period_unparseable"
+
+    # Post-impl ISS-005 (fresh-loop1): pre-scan the window for type
+    # drift on any TTM-aggregated numeric field. If found, record a
+    # skipped_window entry and return rather than silent-zero through
+    # the aggregation. Fields cover income / cash_flow / balance.
+    # Track type drift AND per-denominator missing-data, so each
+    # multiple can be skipped independently when its critical TTM
+    # component is absent (ISS-026 fresh-loop2: pre-fix None→0 made
+    # `ttm_revenue` a partial sum when 1+ quarters had revenue=null,
+    # producing silently-understated P/S and EV/Revenue under
+    # `correction_status="applied"` semantic).
+    # Post-impl ISS-035 (fresh-loop3): extend to D&A and ALL balance-
+    # sheet TTM components (cycle 2 fix only tracked revenue / net_income
+    # / ebit). Pre-fix `_num(None) → 0` silently corrupted ev_ebitda
+    # divisor (D&A missing→ttm_ebitda=ttm_ebit only, but the per-ratio
+    # gate `ttm_da > 0` still passed if even one quarter had D&A) and
+    # enterprise_value (debt/cash missing → silent zero).
+    drift_fields: list[str] = []
+    missing_revenue = False
+    missing_net_income = False
+    missing_ebit = False
+    missing_da = False
+    for q in w:
+        for fld in ("revenue", "net_income", "ebit"):
+            v = q.income_row.get(fld)
+            if _is_type_drift(v):
+                drift_fields.append(
+                    f"income.{fld}@{q.report_period}={_drift_label(v)}")
+            elif v is None:
+                if fld == "revenue":
+                    missing_revenue = True
+                elif fld == "net_income":
+                    missing_net_income = True
+                elif fld == "ebit":
+                    missing_ebit = True
+        v_da = q.cash_flow_row.get("depreciation_and_amortization")
+        if _is_type_drift(v_da):
+            drift_fields.append(
+                f"cash_flow.depreciation_and_amortization@{q.report_period}="
+                f"{_drift_label(v_da)}"
+            )
+        elif v_da is None:
+            missing_da = True
+    # Supplementary DL4 guard: a structurally valid window can still
+    # carry a year-to-date CUMULATIVE cash-flow row, which inflates
+    # ttm_da and therefore DEFLATES ev_ebitda (makes the name look
+    # cheaper than truth). Lens-local by design — every other multiple
+    # here is income/balance-derived and unaffected, so suppressing the
+    # whole window would discard correct P/E, P/S, P/B, EV/EBIT and
+    # EV/Revenue over a cash-flow-only defect.
+    # An ATTESTED year-to-date basis is categorical, unlike the D&A
+    # heuristic, and it can sit on the income rows too — which corrupts
+    # TTM revenue / EBIT / net income, i.e. P/E, P/S and EV/EBIT, not
+    # just the cash-flow lens. Suppressing only EV/EBITDA there would
+    # warn about one lens while publishing a wrong P/E, so an attested
+    # window is dropped whole.
+    _attested = attested_ytd_basis(w)
+    if _attested is not None:
+        return _result(skip={
+            "anchor_report_period": period_key,
+            "failure_kind": "attested_ytd_basis",
+            "detail": _attested,
+        })
+    # Every probe flag a window-local check would raise is in
+    # cumulative_rows (same _probe_flags; attested and FX-converted
+    # windows never reach here as flags), so membership is the test.
+    cumulative_cf = any(q.report_period in cumulative_rows for q in w)
+    # An actionable finding supersedes the "could not fully examine"
+    # note: reporting both for one window contradicts itself (the guard
+    # plainly DID find something) and buries the finding.
+    if not cumulative_cf and not cumulative_detection_ran(
+            w, fx_converted=_fx_converted):
+        cumulative_unchecked = True
+    bs_pre = w[3].balance_row
+    missing_shares = False
+    missing_equity = False
+    missing_debt = False
+    missing_cash = False
+    for fld in ("outstanding_shares", "shareholders_equity",
+                "total_debt", "cash_and_equivalents"):
+        v_bs = bs_pre.get(fld)
+        if _is_type_drift(v_bs):
+            drift_fields.append(
+                f"balance.{fld}@{w[3].report_period}={_drift_label(v_bs)}")
+        elif v_bs is None:
+            if fld == "outstanding_shares":
+                missing_shares = True
+            elif fld == "shareholders_equity":
+                missing_equity = True
+            elif fld == "total_debt":
+                missing_debt = True
+            elif fld == "cash_and_equivalents":
+                missing_cash = True
+    if drift_fields:
+        return _result(skip={
+            "anchor_report_period": period_key,
+            "failure_kind": "numeric_field_type_drift",
+            "detail": (
+                "non-None non-numeric value(s) in TTM-aggregated fields: "
+                + "; ".join(drift_fields[:6])
+                + ("; ..." if len(drift_fields) > 6 else "")
+            ),
+        })
+
+    # TTM aggregates read from the aligned window's income rows
+    ttm_revenue = sum(_num(q.income_row.get("revenue")) for q in w)
+    ttm_net_income = sum(_num(q.income_row.get("net_income")) for q in w)
+    ttm_ebit = sum(_num(q.income_row.get("ebit")) for q in w)
+    # Post-impl ISS-006 (fresh-loop1): compute true TTM D&A from
+    # cash_flow rows so EV/EBITDA can be honest. Pre-fix the multiple
+    # was named `ev_ebitda` but used `ttm_ebit` as the divisor (see the
+    # old "approximate EBITDA as EBIT" comment that admitted the
+    # mislabel). Downstream prompts expect EV/EBITDA semantics; silently
+    # serving EV/EBIT corrupts cross-ticker comparisons (capital-
+    # intensive vs asset-light companies have very different D&A%).
+    ttm_da = sum(_num(q.cash_flow_row.get("depreciation_and_amortization"))
+                 for q in w)
+
+    # Balance sheet from the SAME aligned quarter (no longer an
+    # independent lookup map — invariant 1).
+    bs = anchor_q.balance_row
+    shares = _num(bs.get("outstanding_shares"))  # fail-open-ok: guarded by the `shares <= 0` skip below — skips quarter rather than divide-by-zero
+    equity = _num(bs.get("shareholders_equity"))
+    total_debt = _num(bs.get("total_debt"))
+    cash = _num(bs.get("cash_and_equivalents"))
+    # Probe-2 review round-13: short-term investments belong on the EV
+    # cash side. (The provider snapshot EV does NOT include them on the
+    # stored corpus — it nets cash only; current_from_api_ev_cash_basis
+    # states which basis reproduces it.) Optional-additive: absent → 0 (preserves
+    # behavior for artifacts lacking the field; the missing_cash gate
+    # stays keyed on cash_and_equivalents).
+    _ci = bs.get("current_investments")
+    _ci_included = _finite_or_none(_ci) is not None
+    # None = no such line (EV nets cash only). A present non-finite value
+    # (string / bool / NaN) is drift: EV is unknown, so only the EV
+    # multiples go — the field feeds nothing else. Read as absent, it
+    # netted cash only under status ok (cash_only when every row drifted).
+    if _is_type_drift(_ci):
+        investments_drift = _drift_label(_ci)
+    if _ci_included:
+        cash += _ci
+
+    # Forward-anchored price lookup (DL4 §3.3 — never a pre-target bar).
+    # Probe 1B: raw-close preferred — dividend-honest on the same
+    # (retroactively split-adjusted) basis the provider share counts use.
+    pa = forward_anchor_price(target_date_str, weekly, max_lag_days=14)
+    # Post-impl ISS-035 (fresh-loop3): if outstanding_shares was None
+    # we have no way to compute any per-share or capitalization
+    # metric — skip the window via missing_shares (the existing
+    # `shares <= 0` guard already covers it since _num(None)=0, but
+    # be explicit for clarity).
+    # fresh-loop2 ISS-016: emit a skipped_windows entry instead of
+    # silent continue. Pre-fix the operator had no way to distinguish
+    # "TTM not emitted because aligned_quarters rejected this window"
+    # from "TTM not emitted because price/shares were unavailable".
+    if pa is None:
+        return _result(skip={
+            "anchor_report_period": period_key,
+            "failure_kind": "price_anchor_unavailable",
+            "detail": (
+                f"forward_anchor_price returned None for "
+                f"target_date={target_date_str} (no weekly bar within "
+                f"14d forward window of report_period+filing-lag)."
+            ),
+        })
+    if _basis_break is not None and period_key < _basis_break[0]:
+        return _result(skip={
+            "anchor_report_period": period_key,
+            "failure_kind": "share_count_basis_break",
+            "detail": (
+                f"outstanding_shares steps {_basis_break[1]:,.0f} -> "
+                f"{_basis_break[2]:,.0f} at {_basis_break[0]} "
+                f"({_basis_break[2] / _basis_break[1]:.2f}x), a basis "
+                f"step the capital base does not explain — the "
+                f"signature of a split or reverse split. Price history is "
+                f"retroactively adjusted onto the CURRENT basis, so "
+                f"price x shares for this earlier window mixes two bases; "
+                f"window dropped rather than emit a market cap off by "
+                f"~{max(_basis_break[2] / _basis_break[1], _basis_break[1] / _basis_break[2]):.2f}x."
+            ),
+        })
+    if pa.price is None or pa.price <= 0 or shares <= 0 or missing_shares:
+        return _result(skip={
+            "anchor_report_period": period_key,
+            "failure_kind": "invalid_price_or_shares",
+            "detail": (
+                f"price={pa.price!r} shares={shares!r} "
+                f"missing_shares={missing_shares}; window dropped."
+            ),
+        })
+
+    price = pa.price
+    market_cap = price * shares
+    # Post-impl ISS-035 (fresh-loop3): only compute EV when debt + cash
+    # are both available. Missing → ev=None, all ev-derived ratios
+    # emitted as absent.
+    if missing_debt or missing_cash or investments_drift is not None:
+        enterprise_value = None
+    else:
+        enterprise_value = market_cap + total_debt - cash
+
+    # NOTE on bool handling: balance-sheet `outstanding_shares`,
+    # `shareholders_equity`, `total_debt`, `cash_and_equivalents`
+    # bool inputs are already caught by `_is_type_drift(v_bs)` at
+    # the type-drift sweep above → skipped_windows
+    # numeric_field_type_drift entry + return before this
+    # point. The fresh-loop2-cycle1 dead `balance_sheet_bool_value`
+    # gate that lived here has been removed (cycle1 verification
+    # regression R-MED-2: unreachable because `_is_type_drift(True)
+    # == True` in `_is_type_drift` fires first). bool handling in
+    # metrics_snapshot is a separate code path in
+    # compute_historical_multiples.
+
+    entry = {
+        "report_period": period_key,
+        "filing_date": filing_date,
+        # LEGACY: target_date semantics preserved (NOT anchor_date) per
+        # §3.2.0.C. DL5 may collapse via RFC.
+        "price_anchor_date": target_date_str,
+        # NEW additive sub-dict (DL4 §3.2.0.C)
+        "price_anchor": {
+            "target_date": target_date_str,
+            "anchor_date": pa.anchor_date,
+            "lag_days": pa.lag_days,
+            "target_source": target_source,
+            # probe 1B: which basis produced `price` — raw_close
+            # (dividend-honest, split-consistent with provider share
+            # counts) | adjclose_fallback (legacy bars).
+            "price_basis": pa.price_basis,
+        },
+        "fiscal_period": anchor_q.fiscal_period,  # fail-open-ok: metadata passthrough only, not used as a gate
+        "price": round(price, 2),
+        "market_cap": round(market_cap, 0),
+        "multiples": {},
+    }
+
+    # Per-multiple denominator gating (ISS-026 fresh-loop2): emit
+    # each ratio ONLY when all of its TTM income-statement components
+    # were present across all 4 quarters. Pre-fix `_num(None)→0`
+    # silently produced partial-sum TTM totals, making P/E, P/S,
+    # EV/EBITDA, EV/Revenue look like real values when one or more
+    # quarters had `revenue` / `net_income` / `ebit` / D&A absent.
+    # P/E (TTM)
+    if not missing_net_income and ttm_net_income > 0:
+        ttm_eps = ttm_net_income / shares
+        entry["multiples"]["pe"] = round(price / ttm_eps, 2)
+
+    # P/S (TTM)
+    if not missing_revenue and ttm_revenue > 0:
+        revenue_per_share = ttm_revenue / shares
+        entry["multiples"]["ps"] = round(price / revenue_per_share, 2)
+
+    # P/B
+    if not missing_equity and equity > 0:
+        book_per_share = equity / shares
+        entry["multiples"]["pb"] = round(price / book_per_share, 2)
+    elif not missing_equity and equity <= 0:
+        # Probe-2 D4: legitimate negative shareholders_equity
+        # (buyback-heavy issuers). P/B is correctly withheld, but
+        # silently — record the window so the artifact DISCLOSES the
+        # exclusion reason instead of presenting an unexplained gap.
+        negative_equity = True
+
+    # EV/EBITDA (TTM) — true EBITDA = EBIT + D&A per ISS-006.
+    # Gate on EV availability (debt + cash present) + EBIT and D&A
+    # both fully tracked across all 4 quarters (no None / no drift).
+    # fresh-loop2-cycle2 C2B-MED-2: drop the `ttm_da > 0` requirement.
+    # Asset-light companies legitimately report D&A = 0 across the
+    # window (no PPE / amortizable intangibles); EBITDA = EBIT + 0 =
+    # EBIT is the honest figure. Suppressing the multiple here only
+    # forced the operator to read `ev_ebit` separately for the same
+    # information. The `not missing_da` flag still gates on "all 4
+    # quarters reported D&A", distinguishing "true 0" from "missing".
+    ttm_ebitda = ttm_ebit + ttm_da
+    if (enterprise_value is not None
+            and not missing_ebit and not missing_da
+            and not cumulative_cf
+            and ttm_ebitda > 0):
+        entry["multiples"]["ev_ebitda"] = round(enterprise_value / ttm_ebitda, 2)
+    elif (cumulative_cf and enterprise_value is not None
+            and not missing_ebit and not missing_da
+            and ttm_ebitda > 0):
+        # Only attribute the suppression to contamination when EV/EBITDA
+        # would otherwise have been computable — this predicate must
+        # mirror the emission branch above EXACTLY, `ttm_ebitda > 0`
+        # included. Dropping that term blamed the cumulative row on
+        # negative-EBITDA windows where the multiple was unavailable
+        # regardless, hiding an economically meaningful cause behind a
+        # data-defect narrative.
+        cumulative_cf_suppressed = True
+    if (enterprise_value is not None
+            and not missing_ebit and ttm_ebit > 0):
+        entry["multiples"]["ev_ebit"] = round(enterprise_value / ttm_ebit, 2)
+
+    # EV/Revenue (TTM)
+    if (enterprise_value is not None
+            and not missing_revenue and ttm_revenue > 0):
+        entry["multiples"]["ev_revenue"] = round(enterprise_value / ttm_revenue, 2)
+
+    # Probe-2 D5: denominator-fragile ratios. A tiny-but-positive TTM
+    # denominator (recently break-even cyclicals / restructurings)
+    # passed the `> 0` gates and emitted the exact arithmetic value —
+    # e.g. EV/EBITDA of 7.6e11x with status ok and no qualification.
+    # Withhold anything above the absurdity cap and disclose; the cap
+    # (10,000x) sits far above every real extreme in the corpus
+    # (POET/CRDO/NET-class thin denominators run 500-1000x).
+    for _mname in list(entry["multiples"].keys()):
+        _mval = entry["multiples"][_mname]
+        if _mval > _ABSURD_MULTIPLE_CAP:
+            fragile_notes.append(
+                f"{_mname} withheld for {period_key}: {_mval:.4g}x — "
+                f"denominator-fragile (near-zero TTM denominator)"
+            )
+            del entry["multiples"][_mname]
+
+    # Name why each absent multiple is absent, for summary.current's
+    # reason. TXG 20261209: a null total_debt withheld EV/Revenue and the
+    # reason read "negative/zero denominator or missing field", sending
+    # the reader to the denominator. A null stays null — never 0.
+    _ev_inputs = [("balance.total_debt", missing_debt),
+                  ("balance.cash_and_equivalents", missing_cash)]
+    _inputs = {
+        "pe": [("income.net_income", missing_net_income)],
+        "ps": [("income.revenue", missing_revenue)],
+        "pb": [("balance.shareholders_equity", missing_equity)],
+        "ev_ebitda": _ev_inputs + [
+            ("income.ebit", missing_ebit),
+            ("cash_flow.depreciation_and_amortization", missing_da)],
+        "ev_ebit": _ev_inputs + [("income.ebit", missing_ebit)],
+        "ev_revenue": _ev_inputs + [("income.revenue", missing_revenue)],
+    }
+    _denominators = {
+        "pe": ("TTM net_income", ttm_net_income),
+        "ps": ("TTM revenue", ttm_revenue),
+        "pb": ("shareholders_equity", equity),
+        "ev_ebitda": ("TTM EBITDA (ebit + D&A)", ttm_ebitda),
+        "ev_ebit": ("TTM ebit", ttm_ebit),
+        "ev_revenue": ("TTM revenue", ttm_revenue),
+    }
+    _causes = {}
+    for _mname, _fields in _inputs.items():
+        if _mname in entry["multiples"]:
+            continue
+        _nulls = [f"{f} at {period_key}" if f.startswith("balance.")
+                  else f"{f} in a TTM quarter"
+                  for f, is_null in _fields if is_null]
+        _label, _value = _denominators[_mname]
+        if _nulls:
+            _causes[_mname] = (f"null {', '.join(_nulls)} "
+                               f"(a null is not treated as 0)")
+        elif _value <= 0:
+            _causes[_mname] = f"{_label} <= 0 ({_value:,.0f})"
+        elif any(n.startswith(f"{_mname} withheld for {period_key}:")
+                 for n in fragile_notes):
+            _causes[_mname] = (
+                "withheld as denominator-fragile (above the "
+                f"{_ABSURD_MULTIPLE_CAP:,}x cap); see warnings")
+    if investments_drift is not None:
+        # No feed text here: the summary searches reasons for keywords
+        # ("weighted_average" appends live-value advice).
+        _drift_cause = (f"balance.current_investments at {period_key} is "
+                        f"not a finite number (type drift), so EV is unknown")
+        for _mname in ("ev_ebitda", "ev_ebit", "ev_revenue"):
+            _causes[_mname] = "; ".join(
+                c for c in (_causes.get(_mname), _drift_cause) if c)
+    absent = _causes
+
+    # fresh-loop2 ISS-017: gate empty-multiples entry. Pre-fix a
+    # window that had valid price+shares but ALL denominators
+    # (net_income, revenue, equity, ebit, ebitda) were missing/zero
+    # produced a quarterly_data entry with `multiples: {}` — counted
+    # as a window in `quarters_used` but contributing nothing to any
+    # summary stat. Bookkeeping noise; suppress at the gate and
+    # surface in skipped_windows.
+    if not entry["multiples"]:
+        return _result(skip={
+            "anchor_report_period": period_key,
+            "failure_kind": "no_computable_multiples",
+            "detail": (
+                "all denominators missing or <=0; window contributes "
+                "no multiple. price + shares valid but net_income, "
+                "revenue, equity, ebit, ebitda all unusable."
+                + (f" balance.current_investments is not a finite number "
+                   f"({investments_drift}), so EV is unknown."
+                   if investments_drift is not None else "")
+            ),
+        })
+
+    # The FMP backfill writes the quarter's WEIGHTED-AVERAGE count into
+    # outstanding_shares and tags the row. price x weighted shares
+    # understates the point-in-time cap when the count grows (TWST ~-8%,
+    # SPCX ~-12%). Kept in the band as an approximation, labelled; never
+    # served as `current` (see summary below).
+    if bs.get("outstanding_shares_basis") == "weighted_average":
+        entry["outstanding_shares_basis"] = "weighted_average"
+        weighted_shares = True
+
+    # Probe-2 round-15 F4: track the EV cash-side basis per window so a
+    # provider dropping current_investments for SOME quarters (mixed
+    # net-debt bases inside one 2Y band) is disclosed instead of silently
+    # shifting the band (MU repro: 20B investments -> None moves
+    # EV/EBITDA 11.70 -> 12.19 under status ok). Count only windows that
+    # EMIT an EV multiple: one that emits none is not on the EV axis.
+    if any(k in entry["multiples"]
+           for k in ("ev_revenue", "ev_ebitda", "ev_ebit")):
+        ev_ci_included = _ci_included
+
+    return _result(entry=entry)
+
+
+def _assemble_warnings(
+        *,
+        status,
+        newest_reported_period,
+        latest_aligned_report_period,
+        fx_warnings_to_propagate,
+        cumulative_unchecked_windows,
+        cumulative_cf_windows,
+        cumulative_rows,
+        negative_equity_windows,
+        fragile_denominator_notes,
+        investments_drift_windows,
+        ev_windows_with_investments,
+        ev_windows_without_investments,
+        quarterly_data,
+        snapshot_ratio_exclusions,
+        _ms_shape_warning,
+        weighted_share_windows,
+        latest_shares_weighted,
+        latest_window_dropped,
+        _basis_break,
+        stale_period_warning,
+) -> tuple:
+    """Band-level warnings and the status they downgrade, plus the
+    `ev_cash_basis` and `lag_fields` built alongside them. Moved verbatim
+    from compute_historical_multiples (plan 2026-12-12 step 3)."""
+    # C7: current lags the newest reported income quarter (upstream
+    # intersection exclusion — no SkippedWindow record exists for it).
+    current_lags_newest_reported = (
+        newest_reported_period is not None
+        and newest_reported_period > latest_aligned_report_period
+    )
+    out_warnings = list(fx_warnings_to_propagate)
+    # Probe-2 D4/D5 disclosures — both downgrade status so the valuation
+    # prompt's "read status + warnings" rule surfaces them.
+    if cumulative_unchecked_windows:
+        out_warnings.append(
+            f"Cumulative-cash-flow detection did NOT run for "
+            f"{len(cumulative_unchecked_windows)} window(s) "
+            f"({', '.join(str(p) for p in cumulative_unchecked_windows[:8])}"
+            f"{'…' if len(cumulative_unchecked_windows) > 8 else ''}): either a "
+            f"row carries no usable depreciation_and_amortization probe, or the "
+            f"window was FX-converted (the probe ratio is not FX-invariant, so a "
+            f"converted window cannot be judged — see currency_conversion). "
+            f"EV/EBITDA there is UNVERIFIED on the year-to-date axis, not "
+            f"verified clean."
+        )
+        # Deliberately does NOT downgrade `status`, unlike the branches around
+        # it. A dataset that simply omits D&A is not a degraded run — one
+        # guard was unavailable. Downgrading here would fire permanently for
+        # every such issuer and dilute the signal `status` carries.
+    if cumulative_cf_windows:
+        out_warnings.append(
+            f"EV/EBITDA suppressed for {len(cumulative_cf_windows)} window(s) "
+            f"({', '.join(str(p) for p in cumulative_cf_windows)}): a cash-flow "
+            f"row in each looks year-to-date CUMULATIVE, which would inflate "
+            f"TTM D&A and understate EV/EBITDA. Every other multiple in those "
+            f"windows is income/balance-derived and is retained."
+            + (f" Flagged row(s) {', '.join(sorted(cumulative_rows))} suppress "
+               f"every window that sums them."
+               if cumulative_rows else "")
+        )
+        if status == "ok":
+            status = "ok_with_warnings"
+    if negative_equity_windows:
+        out_warnings.append(
+            f"P/B suppressed for {len(negative_equity_windows)} window(s) "
+            f"({', '.join(negative_equity_windows)}): shareholders_equity "
+            f"<= 0 — negative-book issuer (buyback-heavy balance sheet). "
+            f"Exclude P/B in method_screen with this reason; the absence "
+            f"is a method exclusion, not a data gap."
+        )
+        if status == "ok":
+            status = "ok_with_warnings"
+    if fragile_denominator_notes:
+        out_warnings.extend(fragile_denominator_notes)
+        if status == "ok":
+            status = "ok_with_warnings"
+    if investments_drift_windows:
+        out_warnings.append(
+            f"EV multiples withheld for {len(investments_drift_windows)} "
+            f"window(s) ({', '.join(investments_drift_windows)}): "
+            f"balance.current_investments is present but not a finite number "
+            f"(type drift), so EV is unknown there. The other multiples in "
+            f"those windows do not use it and are computed as usual."
+        )
+        if status == "ok":
+            status = "ok_with_warnings"
+    # Probe-2 round-15 F4: disclose the EV cash-side basis. "mixed" (the
+    # provider supplied current_investments for some quarters only) warps
+    # the band's internal consistency and warrants a warning; a uniform
+    # basis is just declared.
+    ev_cash_basis: Optional[str] = None
+    if ev_windows_with_investments and ev_windows_without_investments:
+        ev_cash_basis = "mixed"
+        out_warnings.append(
+            f"EV cash side is MIXED across the band: "
+            f"{ev_windows_with_investments} window(s) include "
+            f"current_investments, {ev_windows_without_investments} lack "
+            f"it — EV multiples are not on one net-debt basis; compare "
+            f"against current values with caution."
+        )
+        if status == "ok":
+            status = "ok_with_warnings"
+    elif ev_windows_with_investments:
+        ev_cash_basis = "cash_plus_short_term_investments"
+    elif ev_windows_without_investments:
+        ev_cash_basis = "cash_only"
+    # Probe-2 round-15 F5: per-window `target_source` tags marked the
+    # rp+45d filing-date heuristic, but the valuation consumer reads
+    # top-level status/warnings — surface the count so look-ahead-biased
+    # anchors (non-accelerated issuers filing on day 60+) are visible on
+    # the decision path.
+    _estimated_anchor_windows = [
+        q.get("report_period") for q in quarterly_data
+        if (q.get("price_anchor") or {}).get("target_source")
+        in ("report_period_plus_45d_estimated", "report_period_unparseable")
+    ]
+    if _estimated_anchor_windows:
+        out_warnings.append(
+            f"{len(_estimated_anchor_windows)} of {len(quarterly_data)} "
+            f"window(s) anchor price on an ESTIMATED knowledge date "
+            f"(report_period+45d heuristic; no filing_date on any "
+            f"statement row): {', '.join(str(p) for p in _estimated_anchor_windows[:8])}"
+            f"{'…' if len(_estimated_anchor_windows) > 8 else ''} — the "
+            f"45d lag understates 10-K filing lags (60-90d), so these "
+            f"points can carry look-ahead bias; discount band confidence."
+        )
+        if status == "ok":
+            status = "ok_with_warnings"
+    if snapshot_ratio_exclusions:
+        out_warnings.extend(snapshot_ratio_exclusions)
+        if status == "ok":
+            status = "ok_with_warnings"
+    if _ms_shape_warning:
+        out_warnings.append(_ms_shape_warning)
+        if status == "ok":
+            status = "ok_with_warnings"
+    if weighted_share_windows:
+        out_warnings.append(
+            f"{len(weighted_share_windows)} of {len(quarterly_data)} window(s) "
+            f"price a weighted-average share count (outstanding_shares_basis="
+            f"weighted_average, provider backfill), not a point-in-time one: "
+            f"{', '.join(weighted_share_windows[:8])}"
+            f"{'…' if len(weighted_share_windows) > 8 else ''}. Their market "
+            f"cap and multiples are APPROXIMATE (low when the count grows)"
+            + ("; summary.*.current is withheld for the newest one."
+               if latest_shares_weighted and not latest_window_dropped
+               else ".")
+        )
+        if status == "ok":
+            status = "ok_with_warnings"
+    if _basis_break is not None:
+        out_warnings.append(
+            f"share count basis break at {_basis_break[0]}: "
+            f"outstanding_shares steps {_basis_break[1]:,.0f} -> "
+            f"{_basis_break[2]:,.0f}, a "
+            f"~{max(_basis_break[2] / _basis_break[1], _basis_break[1] / _basis_break[2]):.2f}x "
+            f"change the capital base does not explain. "
+            f"Windows anchored before that date were DROPPED — their share "
+            f"count is stated on a superseded basis while the price history "
+            f"is retroactively adjusted onto the current one, so their market "
+            f"cap (and every multiple built on it) would be wrong by that "
+            f"factor. The remaining band is shorter than it looks; treat it "
+            f"as a weak anchor and say so."
+        )
+        if status == "ok":
+            status = "ok_with_warnings"
+    if stale_period_warning:
+        out_warnings.append(stale_period_warning)
+        # Downgrade the status too. `current_from_api` silently becoming {}
+        # under status="ok" leaves no signal a consumer acts on.
+        #
+        # Note this required BOTH halves: the status downgrade here AND a
+        # matching read requirement in prompts/evaluate-valuation.md (the
+        # "Three Anchors" section), which previously read `warnings` only for
+        # fcf_inputs.json and nothing at all for this file. Emitting a signal
+        # into a channel no consumer reads is not a fix — verify the read side
+        # exists before claiming the producer side is enough.
+        if status == "ok":
+            status = "ok_with_warnings"
+    lag_fields: dict = {}
+    if current_lags_newest_reported:
+        lag_fields = {
+            "current_lags_newest_reported": True,
+            "newest_reported_quarter": newest_reported_period,
+        }
+        out_warnings.append(
+            f"summary.current reflects {latest_aligned_report_period}, but the "
+            f"newest reported income quarter is {newest_reported_period} — that "
+            f"quarter could not be aligned across all 3 statement families "
+            f"(one family likely lags a filing); treat 'current' as one "
+            f"quarter behind."
+        )
+        if status == "ok":
+            status = "ok_with_warnings"
+    return out_warnings, status, ev_cash_basis, lag_fields
 
 
 def compute_historical_multiples(
@@ -626,6 +1448,24 @@ def compute_historical_multiples(
     # produces useless comparison ranges. The slice runs BEFORE the
     # main loop so quarterly_data and summary stats both see the
     # same horizon.
+    # A row the D&A probe flags as year-to-date is suppressed in EVERY window
+    # that sums it, not only where its own window's Q1 baseline exposed it
+    # (MSFT 20261210: three windows summing the flagged 24.582B FY25-Q4 row
+    # emitted EV/EBITDA; band min 14.89 came from one). Collected over all
+    # aligned windows BEFORE the horizon slice, so a row flagged only in an
+    # older window still marks the band windows that contain it. A flag read
+    # only against the NEXT year's Q1 propagates too: it is how a
+    # year-to-date row whose run rate falls is caught at all (it reads under
+    # the bar against its own Q1). A divestiture-shrunk next Q1 then
+    # suppresses clean windows -- the accepted direction, a visibly withheld
+    # lens rather than a silently wrong TTM. No flag is released here: a
+    # next-year Q1 at a flagged row's level also fits a real year-to-date row
+    # when the run rate jumps (PANW 20261209's step-up stays withheld, with
+    # its reason; quarter_window: no release without a per-column proof).
+    cumulative_rows: set = set()
+    for w in valid_windows:
+        cumulative_rows |= cumulative_flagged_periods(
+            w, fx_converted=_fx_converted)
     valid_windows = valid_windows[-8:]
 
     # Share-basis gate (plan 2026-11-12, loop-20261111 ISS-081). Price
@@ -634,10 +1474,31 @@ def compute_historical_multiples(
     # step for `_share_basis_break` to see (probe: P/E median 5.0 -> 2.5,
     # status ok). Refuse rather than rescale — a restated feed would be
     # adjusted twice. A missing split record is unknown, not "no split".
+    #
+    # Certify against the newest window that HAS a usable share count, not
+    # the newest window. CRWD 20261209: both quarters after its 2026-07-02
+    # 4:1 split had `outstanding_shares: null`, so the newest window postdated
+    # the split and the verdict said ok — yet those windows are dropped below
+    # for missing shares, `_share_basis_break` (which reads the same usable
+    # counts) saw no step, and every surviving window priced a split-adjusted
+    # close against a pre-split count (P/S ~4x low, status partial, no split
+    # warning). This verdict covers splits after the newest observable count;
+    # the break detector covers steps between observable counts.
     from scripts.corporate_actions import share_basis_verdict
-    _basis, _basis_detail = share_basis_verdict(
-        price_data.get("splits"),
-        max(w[3].report_period for w in valid_windows))
+    _counted = [w[3].report_period for w in valid_windows
+                if _positive_or_none(
+                    w[3].balance_row.get("outstanding_shares")) is not None]
+    _basis, _basis_detail = "ok", None
+    if _counted:
+        _basis, _basis_detail = share_basis_verdict(
+            price_data.get("splits"), max(_counted))
+        _uncounted = [w[3].report_period for w in valid_windows
+                      if w[3].report_period > max(_counted)]
+        if _basis != "ok" and _uncounted:
+            _basis_detail = (
+                f"{_basis_detail} (newest usable outstanding_shares is "
+                f"{max(_counted)}; newer window(s) "
+                f"{', '.join(_uncounted)} carry no usable share count)")
     if _basis != "ok":
         return emit_dl3c_root_marker({
             "status": "error",
@@ -685,448 +1546,45 @@ def compute_historical_multiples(
     # Compute TTM multiples for each aligned 4-quarter window
     quarterly_data: list[dict] = []
 
-    def _num(v):
-        # None → 0 (legitimate absence). Numeric finite → numeric.
-        # Bool rejected (Python bool is int subclass but not a financial value).
-        # NaN / Inf rejected so they don't propagate into TTM sums (ISS-038
-        # fresh-loop4).
-        if v is None or isinstance(v, bool):
-            return 0
-        if not isinstance(v, (int, float)):
-            return 0
-        try:
-            return v if math.isfinite(float(v)) else 0
-        except (TypeError, ValueError):
-            return 0
-
-    def _is_type_drift(v) -> bool:
-        # Post-impl ISS-005 (fresh-loop1): non-None non-numeric values
-        # (most commonly numeric strings like "5000000000" from yfinance
-        # cache corruption or mixed JSON encoding) are type drift from the
-        # upstream contract. Pre-fix `_num()` silently coerced them to 0,
-        # which made `enterprise_value = market_cap + 0 - 0`, `pe`, `ev/*`
-        # all silently understate or omit without surfacing the data
-        # quality problem. Skip the window with a recorded reason instead.
-        # `None` is treated as legitimate absence (sparse field) and not
-        # flagged as drift.
-        # Post-impl ISS-038 (fresh-loop4): also flag NaN / Inf floats as
-        # type drift. Pre-fix `float("nan")` passed isinstance(float) check
-        # and propagated into TTM sums (`sum([1.0, 2.0, NaN, 3.0]) = NaN`),
-        # silently poisoning every multiple downstream.
-        if v is None:
-            return False
-        if isinstance(v, bool):
-            return True
-        if not isinstance(v, (int, float)):
-            return True
-        try:
-            return not math.isfinite(float(v))
-        except (TypeError, ValueError):
-            return True
-
     negative_equity_windows: list = []   # probe-2 D4
     cumulative_cf_windows: list = []     # YTD-cumulative cash-flow rows
     cumulative_unchecked_windows: list = []   # probe unusable -> gate did NOT run
     fragile_denominator_notes: list = []  # probe-2 D5
+    absent_causes: dict = {}   # report_period -> {multiple: why it is absent}
+    weighted_share_windows: list = []   # anchor share count is weighted-average
     ev_windows_with_investments = 0      # probe-2 round-15 F4
     ev_windows_without_investments = 0   # probe-2 round-15 F4
+    investments_drift_windows: list = []   # "period=type", priced windows only
     # Pre-pass: which windows state their share count on a superseded basis.
     # Computed over the whole band before any window is priced, because the
     # answer is a property of the SERIES, not of one window.
     _basis_break = _share_basis_break(valid_windows)
     for w in valid_windows:
-        anchor_q = w[3]
-        period_key = anchor_q.report_period
-
-        # Separate two different concepts:
-        #   period_key        — index into balance sheets / identity of the quarter
-        #   target_date_str   — the date we look up price at (must NOT precede filing_date)
-        # fresh-loop2-cycle2 C2B-HIGH-1: knowledge-date completeness requires
-        # max(filing_date across income / cash_flow / balance). Pre-fix the
-        # anchor used only income.filing_date — but the income statement
-        # can be filed BEFORE balance/CF in a multi-document filing chain
-        # (e.g. earnings release filed first, 10-Q with balance amended
-        # later). Anchoring against the earliest of the three permits
-        # look-ahead bias: the market did not yet know the balance/CF
-        # numbers at income.filing_date.
-        candidate_filings: list[str] = []
-        for q in w:
-            for row in (q.income_row, q.cash_flow_row, q.balance_row):
-                fd = row.get("filing_date")
-                if isinstance(fd, str) and fd:
-                    try:
-                        _parse_date(fd)
-                        candidate_filings.append(fd)
-                    except (ValueError, TypeError):
-                        # malformed filing_date — ignore this one,
-                        # other rows may still carry a valid date
-                        pass
-        filing_date = max(candidate_filings) if candidate_filings else None
-        target_date_str = None
-        target_source = None
-        if filing_date:
-            target_date_str = filing_date
-            target_source = "max_filing_date_across_statements"
-        if target_date_str is None:
-            # Fallback: typical 45-day quarterly filing lag — still better than
-            # anchoring on report_period (which gives the market clairvoyance).
-            # fresh-loop2-cycle2 C2B-HIGH-2 partial mitigation: the true fix
-            # requires the upstream fetch script to populate filing_date
-            # on income/cash_flow/balance rows. Until then, the rp+45d
-            # heuristic estimates the knowledge date with a documented
-            # bias: typically OK for 10-Q (filed within 45d) but too
-            # aggressive for 10-K (filed 60-90d after fiscal year end).
-            # Distinct target_source tag flags that consumers should
-            # discount confidence on these windows.
-            try:
-                rp_dt = _parse_date(period_key)
-                target_date_str = (rp_dt + timedelta(days=45)).strftime("%Y-%m-%d")
-                target_source = "report_period_plus_45d_estimated"
-            except ValueError:
-                target_date_str = period_key
-                target_source = "report_period_unparseable"
-
-        # Post-impl ISS-005 (fresh-loop1): pre-scan the window for type
-        # drift on any TTM-aggregated numeric field. If found, record a
-        # skipped_window entry and continue rather than silent-zero through
-        # the aggregation. Fields cover income / cash_flow / balance.
-        # Track type drift AND per-denominator missing-data, so each
-        # multiple can be skipped independently when its critical TTM
-        # component is absent (ISS-026 fresh-loop2: pre-fix None→0 made
-        # `ttm_revenue` a partial sum when 1+ quarters had revenue=null,
-        # producing silently-understated P/S and EV/Revenue under
-        # `correction_status="applied"` semantic).
-        # Post-impl ISS-035 (fresh-loop3): extend to D&A and ALL balance-
-        # sheet TTM components (cycle 2 fix only tracked revenue / net_income
-        # / ebit). Pre-fix `_num(None) → 0` silently corrupted ev_ebitda
-        # divisor (D&A missing→ttm_ebitda=ttm_ebit only, but the per-ratio
-        # gate `ttm_da > 0` still passed if even one quarter had D&A) and
-        # enterprise_value (debt/cash missing → silent zero).
-        drift_fields: list[str] = []
-        missing_revenue = False
-        missing_net_income = False
-        missing_ebit = False
-        missing_da = False
-        for q in w:
-            for fld in ("revenue", "net_income", "ebit"):
-                v = q.income_row.get(fld)
-                if _is_type_drift(v):
-                    drift_fields.append(f"income.{fld}@{q.report_period}={v!r}")
-                elif v is None:
-                    if fld == "revenue":
-                        missing_revenue = True
-                    elif fld == "net_income":
-                        missing_net_income = True
-                    elif fld == "ebit":
-                        missing_ebit = True
-            v_da = q.cash_flow_row.get("depreciation_and_amortization")
-            if _is_type_drift(v_da):
-                drift_fields.append(
-                    f"cash_flow.depreciation_and_amortization@{q.report_period}={v_da!r}"
-                )
-            elif v_da is None:
-                missing_da = True
-        # Supplementary DL4 guard: a structurally valid window can still
-        # carry a year-to-date CUMULATIVE cash-flow row, which inflates
-        # ttm_da and therefore DEFLATES ev_ebitda (makes the name look
-        # cheaper than truth). Lens-local by design — every other multiple
-        # here is income/balance-derived and unaffected, so suppressing the
-        # whole window would discard correct P/E, P/S, P/B, EV/EBIT and
-        # EV/Revenue over a cash-flow-only defect.
-        # An ATTESTED year-to-date basis is categorical, unlike the D&A
-        # heuristic, and it can sit on the income rows too — which corrupts
-        # TTM revenue / EBIT / net income, i.e. P/E, P/S and EV/EBIT, not
-        # just the cash-flow lens. Suppressing only EV/EBITDA there would
-        # warn about one lens while publishing a wrong P/E, so an attested
-        # window is dropped whole.
-        _attested = attested_ytd_basis(w)
-        if _attested is not None:
-            skipped_serialized.append({
-                "anchor_report_period": period_key,
-                "failure_kind": "attested_ytd_basis",
-                "detail": _attested,
-            })
+        r = _process_window(w, weekly=weekly, cumulative_rows=cumulative_rows,
+                            _fx_converted=_fx_converted,
+                            _basis_break=_basis_break)
+        if r.cumulative_unchecked:
+            cumulative_unchecked_windows.append(r.period_key)
+        if r.negative_equity:
+            negative_equity_windows.append(r.period_key)
+        if r.cumulative_cf_suppressed:
+            cumulative_cf_windows.append(r.period_key)
+        fragile_denominator_notes.extend(r.fragile_notes)
+        if r.absent_causes is not None:
+            absent_causes[r.period_key] = r.absent_causes
+        if r.skip is not None:
+            skipped_serialized.append(r.skip)
             continue
-        cumulative_cf = detect_cumulative_cash_flow(
-            w, fx_converted=_fx_converted) is not None
-        # An actionable finding supersedes the "could not fully examine"
-        # note: reporting both for one window contradicts itself (the guard
-        # plainly DID find something) and buries the finding.
-        if not cumulative_cf and not cumulative_detection_ran(
-                w, fx_converted=_fx_converted):
-            cumulative_unchecked_windows.append(period_key)
-        bs_pre = w[3].balance_row
-        missing_shares = False
-        missing_equity = False
-        missing_debt = False
-        missing_cash = False
-        for fld in ("outstanding_shares", "shareholders_equity",
-                    "total_debt", "cash_and_equivalents"):
-            v_bs = bs_pre.get(fld)
-            if _is_type_drift(v_bs):
-                drift_fields.append(f"balance.{fld}@{w[3].report_period}={v_bs!r}")
-            elif v_bs is None:
-                if fld == "outstanding_shares":
-                    missing_shares = True
-                elif fld == "shareholders_equity":
-                    missing_equity = True
-                elif fld == "total_debt":
-                    missing_debt = True
-                elif fld == "cash_and_equivalents":
-                    missing_cash = True
-        if drift_fields:
-            skipped_serialized.append({
-                "anchor_report_period": period_key,
-                "failure_kind": "numeric_field_type_drift",
-                "detail": (
-                    "non-None non-numeric value(s) in TTM-aggregated fields: "
-                    + "; ".join(drift_fields[:6])
-                    + ("; ..." if len(drift_fields) > 6 else "")
-                ),
-            })
-            continue
-
-        # TTM aggregates read from the aligned window's income rows
-        ttm_revenue = sum(_num(q.income_row.get("revenue")) for q in w)
-        ttm_net_income = sum(_num(q.income_row.get("net_income")) for q in w)
-        ttm_ebit = sum(_num(q.income_row.get("ebit")) for q in w)
-        # Post-impl ISS-006 (fresh-loop1): compute true TTM D&A from
-        # cash_flow rows so EV/EBITDA can be honest. Pre-fix the multiple
-        # was named `ev_ebitda` but used `ttm_ebit` as the divisor (see the
-        # old "approximate EBITDA as EBIT" comment that admitted the
-        # mislabel). Downstream prompts expect EV/EBITDA semantics; silently
-        # serving EV/EBIT corrupts cross-ticker comparisons (capital-
-        # intensive vs asset-light companies have very different D&A%).
-        ttm_da = sum(_num(q.cash_flow_row.get("depreciation_and_amortization"))
-                     for q in w)
-
-        # Balance sheet from the SAME aligned quarter (no longer an
-        # independent lookup map — invariant 1).
-        bs = anchor_q.balance_row
-        shares = _num(bs.get("outstanding_shares"))  # fail-open-ok: guarded by `if shares <= 0: continue` below — skips quarter rather than divide-by-zero
-        equity = _num(bs.get("shareholders_equity"))
-        total_debt = _num(bs.get("total_debt"))
-        cash = _num(bs.get("cash_and_equivalents"))
-        # Probe-2 review round-13: short-term investments belong on the EV
-        # cash side — the metrics_snapshot net-cash basis includes them, so
-        # omitting them here compared historical multiples on one net-debt
-        # basis against current values on another (cash-rich issuers most
-        # affected). Optional-additive: absent/non-numeric → 0 (preserves
-        # behavior for artifacts lacking the field; the missing_cash gate
-        # stays keyed on cash_and_equivalents).
-        _ci = bs.get("current_investments")
-        _ci_included = (
-            _ci is not None and not isinstance(_ci, bool)
-            and isinstance(_ci, (int, float)) and math.isfinite(_ci)
-        )
-        if _ci_included:
-            cash += _ci
-
-        # Forward-anchored price lookup (DL4 §3.3 — never a pre-target bar).
-        # Probe 1B: raw-close preferred — dividend-honest on the same
-        # (retroactively split-adjusted) basis the provider share counts use.
-        pa = forward_anchor_price(target_date_str, weekly, max_lag_days=14)
-        # Post-impl ISS-035 (fresh-loop3): if outstanding_shares was None
-        # we have no way to compute any per-share or capitalization
-        # metric — skip the window via missing_shares (the existing
-        # `shares <= 0` guard already covers it since _num(None)=0, but
-        # be explicit for clarity).
-        # fresh-loop2 ISS-016: emit a skipped_windows entry instead of
-        # silent continue. Pre-fix the operator had no way to distinguish
-        # "TTM not emitted because aligned_quarters rejected this window"
-        # from "TTM not emitted because price/shares were unavailable".
-        if pa is None:
-            skipped_serialized.append({
-                "anchor_report_period": period_key,
-                "failure_kind": "price_anchor_unavailable",
-                "detail": (
-                    f"forward_anchor_price returned None for "
-                    f"target_date={target_date_str} (no weekly bar within "
-                    f"14d forward window of report_period+filing-lag)."
-                ),
-            })
-            continue
-        if _basis_break is not None and period_key < _basis_break[0]:
-            skipped_serialized.append({
-                "anchor_report_period": period_key,
-                "failure_kind": "share_count_basis_break",
-                "detail": (
-                    f"outstanding_shares steps {_basis_break[1]:,.0f} -> "
-                    f"{_basis_break[2]:,.0f} at {_basis_break[0]} "
-                    f"({_basis_break[2] / _basis_break[1]:.2f}x), a basis "
-                    f"step the capital base does not explain — the "
-                    f"signature of a split or reverse split. Price history is "
-                    f"retroactively adjusted onto the CURRENT basis, so "
-                    f"price x shares for this earlier window mixes two bases; "
-                    f"window dropped rather than emit a market cap off by "
-                    f"~{max(_basis_break[2] / _basis_break[1], _basis_break[1] / _basis_break[2]):.2f}x."
-                ),
-            })
-            continue
-        if pa.price is None or pa.price <= 0 or shares <= 0 or missing_shares:
-            skipped_serialized.append({
-                "anchor_report_period": period_key,
-                "failure_kind": "invalid_price_or_shares",
-                "detail": (
-                    f"price={pa.price!r} shares={shares!r} "
-                    f"missing_shares={missing_shares}; window dropped."
-                ),
-            })
-            continue
-
-        price = pa.price
-        market_cap = price * shares
-        # Post-impl ISS-035 (fresh-loop3): only compute EV when debt + cash
-        # are both available. Missing → ev=None, all ev-derived ratios
-        # emitted as absent.
-        if missing_debt or missing_cash:
-            enterprise_value = None
-        else:
-            enterprise_value = market_cap + total_debt - cash
-            # Probe-2 round-15 F4: track the EV cash-side basis per window
-            # so a provider dropping current_investments for SOME quarters
-            # (mixed net-debt bases inside one 2Y band) is disclosed
-            # instead of silently shifting the band (MU repro: 20B
-            # investments → None moves EV/EBITDA 11.70 → 12.19 under
-            # status ok).
-            if _ci_included:
-                ev_windows_with_investments += 1
-            else:
-                ev_windows_without_investments += 1
-
-        # NOTE on bool handling: balance-sheet `outstanding_shares`,
-        # `shareholders_equity`, `total_debt`, `cash_and_equivalents`
-        # bool inputs are already caught by `_is_type_drift(v_bs)` at
-        # the type-drift sweep above (L379) → skipped_windows
-        # numeric_field_type_drift entry + `continue` before this
-        # point. The fresh-loop2-cycle1 dead `balance_sheet_bool_value`
-        # gate that lived here has been removed (cycle1 verification
-        # regression R-MED-2: unreachable because `_is_type_drift(True)
-        # == True` at L287-288 fires first). bool handling in
-        # metrics_snapshot is a separate code path — see L555-568.
-
-        entry = {
-            "report_period": period_key,
-            "filing_date": filing_date,
-            # LEGACY: target_date semantics preserved (NOT anchor_date) per
-            # §3.2.0.C. DL5 may collapse via RFC.
-            "price_anchor_date": target_date_str,
-            # NEW additive sub-dict (DL4 §3.2.0.C)
-            "price_anchor": {
-                "target_date": target_date_str,
-                "anchor_date": pa.anchor_date,
-                "lag_days": pa.lag_days,
-                "target_source": target_source,
-                # probe 1B: which basis produced `price` — raw_close
-                # (dividend-honest, split-consistent with provider share
-                # counts) | adjclose_fallback (legacy bars).
-                "price_basis": pa.price_basis,
-            },
-            "fiscal_period": anchor_q.fiscal_period,  # fail-open-ok: metadata passthrough only, not used as a gate
-            "price": round(price, 2),
-            "market_cap": round(market_cap, 0),
-            "multiples": {},
-        }
-
-        # Per-multiple denominator gating (ISS-026 fresh-loop2): emit
-        # each ratio ONLY when all of its TTM income-statement components
-        # were present across all 4 quarters. Pre-fix `_num(None)→0`
-        # silently produced partial-sum TTM totals, making P/E, P/S,
-        # EV/EBITDA, EV/Revenue look like real values when one or more
-        # quarters had `revenue` / `net_income` / `ebit` / D&A absent.
-        # P/E (TTM)
-        if not missing_net_income and ttm_net_income > 0:
-            ttm_eps = ttm_net_income / shares
-            entry["multiples"]["pe"] = round(price / ttm_eps, 2)
-
-        # P/S (TTM)
-        if not missing_revenue and ttm_revenue > 0:
-            revenue_per_share = ttm_revenue / shares
-            entry["multiples"]["ps"] = round(price / revenue_per_share, 2)
-
-        # P/B
-        if not missing_equity and equity > 0:
-            book_per_share = equity / shares
-            entry["multiples"]["pb"] = round(price / book_per_share, 2)
-        elif not missing_equity and equity <= 0:
-            # Probe-2 D4: legitimate negative shareholders_equity
-            # (buyback-heavy issuers). P/B is correctly withheld, but
-            # silently — record the window so the artifact DISCLOSES the
-            # exclusion reason instead of presenting an unexplained gap.
-            negative_equity_windows.append(period_key)
-
-        # EV/EBITDA (TTM) — true EBITDA = EBIT + D&A per ISS-006.
-        # Gate on EV availability (debt + cash present) + EBIT and D&A
-        # both fully tracked across all 4 quarters (no None / no drift).
-        # fresh-loop2-cycle2 C2B-MED-2: drop the `ttm_da > 0` requirement.
-        # Asset-light companies legitimately report D&A = 0 across the
-        # window (no PPE / amortizable intangibles); EBITDA = EBIT + 0 =
-        # EBIT is the honest figure. Suppressing the multiple here only
-        # forced the operator to read `ev_ebit` separately for the same
-        # information. The `not missing_da` flag still gates on "all 4
-        # quarters reported D&A", distinguishing "true 0" from "missing".
-        ttm_ebitda = ttm_ebit + ttm_da
-        if (enterprise_value is not None
-                and not missing_ebit and not missing_da
-                and not cumulative_cf
-                and ttm_ebitda > 0):
-            entry["multiples"]["ev_ebitda"] = round(enterprise_value / ttm_ebitda, 2)
-        elif (cumulative_cf and enterprise_value is not None
-                and not missing_ebit and not missing_da
-                and ttm_ebitda > 0):
-            # Only attribute the suppression to contamination when EV/EBITDA
-            # would otherwise have been computable — this predicate must
-            # mirror the emission branch above EXACTLY, `ttm_ebitda > 0`
-            # included. Dropping that term blamed the cumulative row on
-            # negative-EBITDA windows where the multiple was unavailable
-            # regardless, hiding an economically meaningful cause behind a
-            # data-defect narrative.
-            cumulative_cf_windows.append(period_key)
-        if (enterprise_value is not None
-                and not missing_ebit and ttm_ebit > 0):
-            entry["multiples"]["ev_ebit"] = round(enterprise_value / ttm_ebit, 2)
-
-        # EV/Revenue (TTM)
-        if (enterprise_value is not None
-                and not missing_revenue and ttm_revenue > 0):
-            entry["multiples"]["ev_revenue"] = round(enterprise_value / ttm_revenue, 2)
-
-        # Probe-2 D5: denominator-fragile ratios. A tiny-but-positive TTM
-        # denominator (recently break-even cyclicals / restructurings)
-        # passed the `> 0` gates and emitted the exact arithmetic value —
-        # e.g. EV/EBITDA of 7.6e11x with status ok and no qualification.
-        # Withhold anything above the absurdity cap and disclose; the cap
-        # (10,000x) sits far above every real extreme in the corpus
-        # (POET/CRDO/NET-class thin denominators run 500-1000x).
-        for _mname in list(entry["multiples"].keys()):
-            _mval = entry["multiples"][_mname]
-            if _mval > _ABSURD_MULTIPLE_CAP:
-                fragile_denominator_notes.append(
-                    f"{_mname} withheld for {period_key}: {_mval:.4g}x — "
-                    f"denominator-fragile (near-zero TTM denominator)"
-                )
-                del entry["multiples"][_mname]
-
-        # fresh-loop2 ISS-017: gate empty-multiples entry. Pre-fix a
-        # window that had valid price+shares but ALL denominators
-        # (net_income, revenue, equity, ebit, ebitda) were missing/zero
-        # produced a quarterly_data entry with `multiples: {}` — counted
-        # as a window in `quarters_used` but contributing nothing to any
-        # summary stat. Bookkeeping noise; suppress at the gate and
-        # surface in skipped_windows.
-        if not entry["multiples"]:
-            skipped_serialized.append({
-                "anchor_report_period": period_key,
-                "failure_kind": "no_computable_multiples",
-                "detail": (
-                    "all denominators missing or <=0; window contributes "
-                    "no multiple. price + shares valid but net_income, "
-                    "revenue, equity, ebit, ebitda all unusable."
-                ),
-            })
-            continue
-
-        quarterly_data.append(entry)
+        if r.weighted_shares:
+            weighted_share_windows.append(r.period_key)
+        if r.investments_drift is not None:
+            investments_drift_windows.append(
+                f"{r.period_key}={r.investments_drift}")
+        if r.ev_ci_included is True:
+            ev_windows_with_investments += 1
+        elif r.ev_ci_included is False:
+            ev_windows_without_investments += 1
+        quarterly_data.append(r.entry)
 
     if not quarterly_data:
         # fresh-loop2 ISS-003: envelope consistency — always emit `status`.
@@ -1157,6 +1615,10 @@ def compute_historical_multiples(
         latest_q is not None
         and latest_q.get("report_period") != latest_aligned_report_period
     )
+    latest_shares_weighted = (
+        latest_q is not None
+        and latest_q.get("outstanding_shares_basis") == "weighted_average"
+    )
     if quarterly_data:
         try:
             first_d = datetime.strptime(quarterly_data[0]["report_period"], "%Y-%m-%d")
@@ -1180,7 +1642,7 @@ def compute_historical_multiples(
         # most recent value in quarterly_data is stale relative to the
         # latest aligned anchor.
         current_val = (
-            None if latest_window_dropped
+            None if latest_window_dropped or latest_shares_weighted
             else (latest_q.get("multiples", {}).get(name) if latest_q else None)
         )
         entry = {
@@ -1188,6 +1650,14 @@ def compute_historical_multiples(
             "median": round(_median(values), 2),
             "max": round(max(values), 2),
             "current": current_val,
+            # `current` is the multiple at the LATEST FILING ANCHOR's price,
+            # not at today's price (NET 20261209: ps.current 40.1 at 305.81
+            # read as in-band; at the run-day 349.6 it was 45.85, above the
+            # band max). The live value is current_from_api.
+            "current_basis": "latest_filing_anchor",
+            "current_anchor_date": (
+                (latest_q.get("price_anchor") or {}).get("anchor_date")
+                if current_val is not None else None),
             "data_points": len(values),
             "span_days": span_days,
         }
@@ -1198,6 +1668,15 @@ def compute_historical_multiples(
                     f"newest aligned window {latest_aligned_report_period} "
                     f"was dropped (see skipped_windows); quarterly_data[-1] is "
                     f"{latest_rp}, which is older than the latest aligned anchor."
+                )
+            elif (latest_shares_weighted
+                  and name in (latest_q.get("multiples") or {})):
+                entry["current_unavailable_reason"] = (
+                    f"latest quarter {latest_rp} prices a WEIGHTED-AVERAGE "
+                    f"share count (outstanding_shares_basis=weighted_average, "
+                    f"provider backfill), not a point-in-time count; the "
+                    f"market cap and every multiple on it read low when the "
+                    f"count grows."
                 )
             elif name == "ev_ebitda" and latest_rp in cumulative_cf_windows:
                 # Name the ACTUAL cause. The generic message below would
@@ -1211,7 +1690,10 @@ def compute_historical_multiples(
                     f"EBITDA) would double-count earlier quarters; see warnings."
                 )
             else:
+                _cause = absent_causes.get(latest_rp, {}).get(name)
                 entry["current_unavailable_reason"] = (
+                    f"latest quarter {latest_rp} missing {name}: {_cause}"
+                    if _cause else
                     f"latest quarter {latest_rp} missing {name} "
                     "(negative/zero denominator or missing field)"
                 )
@@ -1287,9 +1769,7 @@ def compute_historical_multiples(
         # both return True, so a provider that ships
         # `price_to_earnings_ratio: true` would silently emit `pe: 1`
         # downstream. Reject bool explicitly at the numeric boundary.
-        if v is None or isinstance(v, bool) or not isinstance(v, (int, float)):
-            continue
-        if not math.isfinite(v):
+        if _finite_or_none(v) is None:
             continue
         # Reject pathologically small values that round to 0.0 — Financial
         # Datasets occasionally returns PE / PS / PB as scientific-notation
@@ -1313,6 +1793,30 @@ def compute_historical_multiples(
             )
             continue
         current_from_api[short] = rounded
+    # Point the weighted-average refusal at a live value only where one
+    # exists. A snapshot whose cap the fetch layer corrected with a weighted
+    # count (market_cap_reconciliation.shares_basis) is not one, and which of
+    # its fields were re-priced is per field: name none, the prompt reads
+    # that block.
+    _snapshot_weighted = (
+        isinstance(ms, dict)
+        and isinstance(ms.get("market_cap_reconciliation"), dict)
+        and ms["market_cap_reconciliation"].get("shares_basis")
+        == "weighted_average")
+    _recon = (ms.get("market_cap_reconciliation")
+              if isinstance(ms, dict) else None)
+    _rescaled = (_recon.get("fields_rescaled")
+                 if isinstance(_recon, dict) else None)
+    if latest_shares_weighted and not _snapshot_weighted:
+        for short in current_from_api:
+            if isinstance(_recon, dict) and not (
+                    isinstance(_rescaled, list)
+                    and field_map[short] in _rescaled):
+                continue       # left at the stale cap: not a live value
+            entry = summary.get(short) or {}
+            if "weighted_average" in (entry.get("current_unavailable_reason") or ""):
+                entry["current_unavailable_reason"] += (
+                    f" Use current_from_api.{short} for the live value.")
 
     # fresh-loop2 ISS-003: envelope consistency with extract_fcf.py.
     # fresh-loop2 cycle 3 C3B-HIGH-2: downgrade the success status when
@@ -1328,149 +1832,29 @@ def compute_historical_multiples(
     else:
         status = "ok"
 
-    # C7: current lags the newest reported income quarter (upstream
-    # intersection exclusion — no SkippedWindow record exists for it).
-    current_lags_newest_reported = (
-        newest_reported_period is not None
-        and newest_reported_period > latest_aligned_report_period
+    out_warnings, status, ev_cash_basis, lag_fields = _assemble_warnings(
+        status=status,
+        newest_reported_period=newest_reported_period,
+        latest_aligned_report_period=latest_aligned_report_period,
+        fx_warnings_to_propagate=fx_warnings_to_propagate,
+        cumulative_unchecked_windows=cumulative_unchecked_windows,
+        cumulative_cf_windows=cumulative_cf_windows,
+        cumulative_rows=cumulative_rows,
+        negative_equity_windows=negative_equity_windows,
+        fragile_denominator_notes=fragile_denominator_notes,
+        investments_drift_windows=investments_drift_windows,
+        ev_windows_with_investments=ev_windows_with_investments,
+        ev_windows_without_investments=ev_windows_without_investments,
+        quarterly_data=quarterly_data,
+        snapshot_ratio_exclusions=snapshot_ratio_exclusions,
+        _ms_shape_warning=_ms_shape_warning,
+        weighted_share_windows=weighted_share_windows,
+        latest_shares_weighted=latest_shares_weighted,
+        latest_window_dropped=latest_window_dropped,
+        _basis_break=_basis_break,
+        stale_period_warning=stale_period_warning,
     )
-    out_warnings = list(fx_warnings_to_propagate)
-    # Probe-2 D4/D5 disclosures — both downgrade status so the valuation
-    # prompt's "read status + warnings" rule surfaces them.
-    if cumulative_unchecked_windows:
-        out_warnings.append(
-            f"Cumulative-cash-flow detection did NOT run for "
-            f"{len(cumulative_unchecked_windows)} window(s) "
-            f"({', '.join(str(p) for p in cumulative_unchecked_windows[:8])}"
-            f"{'…' if len(cumulative_unchecked_windows) > 8 else ''}): either a "
-            f"row carries no usable depreciation_and_amortization probe, or the "
-            f"window was FX-converted (the probe ratio is not FX-invariant, so a "
-            f"converted window cannot be judged — see currency_conversion). "
-            f"EV/EBITDA there is UNVERIFIED on the year-to-date axis, not "
-            f"verified clean."
-        )
-        # Deliberately does NOT downgrade `status`, unlike the branches around
-        # it. A dataset that simply omits D&A is not a degraded run — one
-        # guard was unavailable. Downgrading here would fire permanently for
-        # every such issuer and dilute the signal `status` carries.
-    if cumulative_cf_windows:
-        out_warnings.append(
-            f"EV/EBITDA suppressed for {len(cumulative_cf_windows)} window(s) "
-            f"({', '.join(str(p) for p in cumulative_cf_windows)}): a cash-flow "
-            f"row in each looks year-to-date CUMULATIVE, which would inflate "
-            f"TTM D&A and understate EV/EBITDA. Every other multiple in those "
-            f"windows is income/balance-derived and is retained."
-        )
-        if status == "ok":
-            status = "ok_with_warnings"
-    if negative_equity_windows:
-        out_warnings.append(
-            f"P/B suppressed for {len(negative_equity_windows)} window(s) "
-            f"({', '.join(negative_equity_windows)}): shareholders_equity "
-            f"<= 0 — negative-book issuer (buyback-heavy balance sheet). "
-            f"Exclude P/B in method_screen with this reason; the absence "
-            f"is a method exclusion, not a data gap."
-        )
-        if status == "ok":
-            status = "ok_with_warnings"
-    if fragile_denominator_notes:
-        out_warnings.extend(fragile_denominator_notes)
-        if status == "ok":
-            status = "ok_with_warnings"
-    # Probe-2 round-15 F4: disclose the EV cash-side basis. "mixed" (the
-    # provider supplied current_investments for some quarters only) warps
-    # the band's internal consistency and warrants a warning; a uniform
-    # basis is just declared.
-    ev_cash_basis: Optional[str] = None
-    if ev_windows_with_investments and ev_windows_without_investments:
-        ev_cash_basis = "mixed"
-        out_warnings.append(
-            f"EV cash side is MIXED across the band: "
-            f"{ev_windows_with_investments} window(s) include "
-            f"current_investments, {ev_windows_without_investments} lack "
-            f"it — EV multiples are not on one net-debt basis; compare "
-            f"against current values with caution."
-        )
-        if status == "ok":
-            status = "ok_with_warnings"
-    elif ev_windows_with_investments:
-        ev_cash_basis = "cash_plus_short_term_investments"
-    elif ev_windows_without_investments:
-        ev_cash_basis = "cash_only"
-    # Probe-2 round-15 F5: per-window `target_source` tags marked the
-    # rp+45d filing-date heuristic, but the valuation consumer reads
-    # top-level status/warnings — surface the count so look-ahead-biased
-    # anchors (non-accelerated issuers filing on day 60+) are visible on
-    # the decision path.
-    _estimated_anchor_windows = [
-        q.get("report_period") for q in quarterly_data
-        if (q.get("price_anchor") or {}).get("target_source")
-        in ("report_period_plus_45d_estimated", "report_period_unparseable")
-    ]
-    if _estimated_anchor_windows:
-        out_warnings.append(
-            f"{len(_estimated_anchor_windows)} of {len(quarterly_data)} "
-            f"window(s) anchor price on an ESTIMATED knowledge date "
-            f"(report_period+45d heuristic; no filing_date on any "
-            f"statement row): {', '.join(str(p) for p in _estimated_anchor_windows[:8])}"
-            f"{'…' if len(_estimated_anchor_windows) > 8 else ''} — the "
-            f"45d lag understates 10-K filing lags (60-90d), so these "
-            f"points can carry look-ahead bias; discount band confidence."
-        )
-        if status == "ok":
-            status = "ok_with_warnings"
-    if snapshot_ratio_exclusions:
-        out_warnings.extend(snapshot_ratio_exclusions)
-        if status == "ok":
-            status = "ok_with_warnings"
-    if _ms_shape_warning:
-        out_warnings.append(_ms_shape_warning)
-        if status == "ok":
-            status = "ok_with_warnings"
-    if _basis_break is not None:
-        out_warnings.append(
-            f"share count basis break at {_basis_break[0]}: "
-            f"outstanding_shares steps {_basis_break[1]:,.0f} -> "
-            f"{_basis_break[2]:,.0f}, a "
-            f"~{max(_basis_break[2] / _basis_break[1], _basis_break[1] / _basis_break[2]):.2f}x "
-            f"change the capital base does not explain. "
-            f"Windows anchored before that date were DROPPED — their share "
-            f"count is stated on a superseded basis while the price history "
-            f"is retroactively adjusted onto the current one, so their market "
-            f"cap (and every multiple built on it) would be wrong by that "
-            f"factor. The remaining band is shorter than it looks; treat it "
-            f"as a weak anchor and say so."
-        )
-        if status == "ok":
-            status = "ok_with_warnings"
-    if stale_period_warning:
-        out_warnings.append(stale_period_warning)
-        # Downgrade the status too. `current_from_api` silently becoming {}
-        # under status="ok" leaves no signal a consumer acts on.
-        #
-        # Note this required BOTH halves: the status downgrade here AND a
-        # matching read requirement in prompts/evaluate-valuation.md (the
-        # "Three Anchors" section), which previously read `warnings` only for
-        # fcf_inputs.json and nothing at all for this file. Emitting a signal
-        # into a channel no consumer reads is not a fix — verify the read side
-        # exists before claiming the producer side is enough.
-        if status == "ok":
-            status = "ok_with_warnings"
-    lag_fields: dict = {}
-    if current_lags_newest_reported:
-        lag_fields = {
-            "current_lags_newest_reported": True,
-            "newest_reported_quarter": newest_reported_period,
-        }
-        out_warnings.append(
-            f"summary.current reflects {latest_aligned_report_period}, but the "
-            f"newest reported income quarter is {newest_reported_period} — that "
-            f"quarter could not be aligned across all 3 statement families "
-            f"(one family likely lags a filing); treat 'current' as one "
-            f"quarter behind."
-        )
-        if status == "ok":
-            status = "ok_with_warnings"
+
     # DL3c §3.3 spec L623-632: current_from_api block at L745-774 (now L850-)
     # is API pass-through and carries its OWN currency basis from FD API.
     # Do NOT certify it under the same `currency_conversion` cert block.
@@ -1481,6 +1865,10 @@ def compute_historical_multiples(
         {"current_from_api_currency_basis": "api_native_usd"}
         if cert_block_to_add else {}
     )
+    if "ev_revenue" in current_from_api or "ev_ebitda" in current_from_api:
+        api_basis_sibling["current_from_api_ev_cash_basis"] = (
+            _provider_ev_cash_basis(ms, valid_windows[-1][3].balance_row,
+                                    fx_converted=_fx_converted))
     return emit_dl3c_root_marker({
         "status": status,
         "summary": summary,

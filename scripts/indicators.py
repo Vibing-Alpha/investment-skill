@@ -255,7 +255,38 @@ def calc_macd(
     }
 
 
+# pct_b within this distance of a band (as a fraction of the band width)
+# reads near_lower / near_upper in `position_zone`.
+_NEAR_BAND_PCT_B = 0.1
+
+
 def calc_bollinger(
+    closes: List[float],
+    current_price: Optional[float] = None,
+    period: int = 20,
+    num_std: float = 2.0,
+) -> Dict:
+    """Bollinger bands plus `position_zone`, a finer grade than `position`.
+
+    `position` keeps its vocabulary (prompts and the ETF field list name
+    it). `position_zone` splits each half at pct_b 0.1 / 0.9 into
+    near_lower / near_upper: MSFT 2026-12-10 read pct_b 0.0222 -- price
+    0.47% above the lower band -- as `lower_half`, the same label as a
+    price near the middle (feedback 2026-12-11).
+    """
+    out = _calc_bollinger(closes, current_price, period, num_std)
+    zone = out['position']
+    pct_b = out.get('pct_b')
+    if zone in ('lower_half', 'upper_half') and isinstance(pct_b, (int, float)):
+        if pct_b < _NEAR_BAND_PCT_B:
+            zone = 'near_lower'
+        elif pct_b > 1 - _NEAR_BAND_PCT_B:
+            zone = 'near_upper'
+    out['position_zone'] = zone
+    return out
+
+
+def _calc_bollinger(
     closes: List[float],
     current_price: Optional[float] = None,
     period: int = 20,
@@ -712,9 +743,16 @@ def detect_rsi_divergence(
 
 
 def _valid_volume(v) -> bool:
-    """Volume validity: numeric (non-bool), finite, non-negative."""
-    return (isinstance(v, (int, float)) and not isinstance(v, bool)
-            and math.isfinite(v) and v >= 0)
+    """Volume validity: numeric (non-bool), finite, non-negative.
+
+    An int too large for a float is invalid, not a crash: `math.isfinite`
+    raises OverflowError on it, and a JSON integer can be any size."""
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return False
+    try:
+        return math.isfinite(v) and v >= 0
+    except OverflowError:
+        return False
 
 
 def _valid_close(c) -> bool:
@@ -799,6 +837,8 @@ def calc_volume(
         round(current_vol / vol_ma20, 2)
         if vol_ma20 and vol_ma20 > 0 else None
     )
+    # Without the label's baseline (below) the ratio stays the pre-PR
+    # MA5/MA20: /etf-thesis requires a finite value (code review PR #19).
     vol_ma5 = _sma(volumes, 5)
     vol_ratio_5d_20d = (
         round(vol_ma5 / vol_ma20, 2)
@@ -828,6 +868,11 @@ def calc_volume(
         prior = volumes[:-5]
         vol_prior_avg = _sma(prior, 20)
         if vol_prior_avg and vol_prior_avg > 0:
+            # The published ratio is THIS ratio — the one the label
+            # thresholds. It used to divide by a 20-day MA that included the
+            # 5 days, so CRWD 2026-12-09 read 1.07 beside
+            # `bullish_confirmation` (feedback 2026-12-10).
+            vol_ratio_5d_20d = round(vol_recent_avg / vol_prior_avg, 2)
             vol_expanding = vol_recent_avg > vol_prior_avg * 1.1
             vol_contracting = vol_recent_avg < vol_prior_avg * 0.9
             if price_change > 0 and vol_expanding:
@@ -951,6 +996,47 @@ def _parse_bar_date(raw: str):
         return None
 
 
+def _tail_volume_provisional(daily: List, snapshot: Any) -> Optional[bool]:
+    """Whether a post-close tail bar's volume is still the live-quote figure.
+
+    The provider rounds every FINISHED daily bar's volume to a multiple of
+    100; the current-day bar is built from the live quote and is not. A
+    snapshot stamped at the close passes the timestamp rule while that bar's
+    volume is still being revised (feedback 2026-12-10 TXG / CRWD). Measured
+    2026-12-11 on 75 stored price files: 8,942/8,942 non-tail bars round;
+    19 non-round tails, every one equal to snapshot.volume, revised
+    +1.38..+23.22% when re-observed (n=4); 31 round tails moved 0..+1.21%.
+
+    The contrast is the evidence, so it needs history to contrast against:
+    None unless >= 20 prior bars carry a volume and ALL of them are round
+    (a provider that does not round gives no signal). This is NOT the
+    rejected volume-SIZE heuristic: it reads the figure's provenance, not
+    whether the session was quiet.
+
+    True also needs the measured evidence of provenance: the non-round tail
+    EQUALS snapshot.volume. A non-round tail without that match, or any
+    volume the volume block would reject (_valid_volume), is None. False
+    (finished) is a round tail that is NOT the live-quote figure; a round
+    tail equal to snapshot.volume can be either, so it is None too.
+    """
+    def _vol(b):
+        v = b.get('volume') if isinstance(b, dict) else None
+        return v if _valid_volume(v) else None
+
+    if not daily:
+        return None
+    tail = _vol(daily[-1])
+    prior = [v for v in (_vol(b) for b in daily[:-1]) if v is not None]
+    if tail is None or len(prior) < 20 or any(v % 100 for v in prior):
+        return None
+    live = _vol(snapshot) == tail
+    if not tail % 100:
+        # Round = the provider's finished figure, unless it is also the live
+        # quote's figure: then it can be either.
+        return None if live else False
+    return True if live else None
+
+
 def classify_daily_tail(daily: List[Dict], snapshot: Any) -> Dict:
     """Decide whether the newest daily bar is a COMPLETED session.
 
@@ -1006,6 +1092,9 @@ def classify_daily_tail(daily: List[Dict], snapshot: Any) -> Dict:
         'current_price_source': None,
         'last_complete_session_volume': None,
         'last_complete_session_volume_ratio_vs_ma20': None,
+        # Is the USED tail bar's volume the provider's final figure? See
+        # _tail_volume_provisional. None = not applicable / cannot tell.
+        'tail_volume_provisional': None,
     }
 
     tail_raw = daily[-1].get('time') if (daily and isinstance(daily[-1], dict)) else None
@@ -1047,7 +1136,7 @@ def classify_daily_tail(daily: List[Dict], snapshot: Any) -> Dict:
         return block
 
     from scripts.delta.calendar import (
-        session_close_et, last_closed_trading_day,
+        session_close_et, last_closed_trading_day, is_trading_day,
     )
     # Determinable from the snapshot alone, so record it even when the tail
     # itself is unusable — withholding a known fact is its own defect.
@@ -1069,6 +1158,16 @@ def classify_daily_tail(daily: List[Dict], snapshot: Any) -> Dict:
 
     block['daily_tail_status'] = 'complete_used'
     block['reason'] = 'snapshot_at_or_after_session_close'
+    # The snapshot is evidence about the tail only while it still quotes the
+    # tail's session: no later trading day may have begun by snap time
+    # (a weekend snapshot still quotes Friday; a Monday one does not).
+    snap_et_date = snap_dt.astimezone(close_dt.tzinfo).date()
+    same_session = not any(
+        is_trading_day(tail_date + _dt.timedelta(days=k))
+        for k in range(1, (snap_et_date - tail_date).days + 1)
+    )
+    block['tail_volume_provisional'] = _tail_volume_provisional(
+        daily, snapshot if same_session else None)
     # The PARSED date, not the raw field: a provider timestamp
     # (`2026-08-14T00:00:00Z`) left here unnormalized is unparseable to the
     # staleness count below, which then reports null for a known value.

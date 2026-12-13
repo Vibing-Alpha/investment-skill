@@ -11,13 +11,16 @@ import argparse
 import datetime
 import json
 import math
+import re
 import sys
 from datetime import timezone
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 
 from scripts.cli_utils import emit_dl3c_root_marker, read_json, write_output
 from scripts.constants import CATEGORIES, Status
 from scripts.delta.calendar import today_et, last_closed_trading_day
+from scripts.delta.prune_catalysts import prune_past
 
 PREFIX = "assemble"
 OUTPUT_VERSION = "8.0"
@@ -607,6 +610,23 @@ def _identity_mismatch(dim_name, dim_doc, expected_ticker=None):
 
 
 def build_scores(score_files, weights, expected_ticker=None):
+    """Compute weighted BQ score from dimension scores (see _build_scores).
+
+    A score too large to compute with -- a JSON integer past the float range
+    (OverflowError from the weighting or from isfinite on a sub-score), or a
+    finite float Decimal cannot quantize (InvalidOperation) -- fails closed
+    with overall=None instead of crashing assemble and tier_context.
+    """
+    try:
+        return _build_scores(score_files, weights, expected_ticker)
+    except (OverflowError, InvalidOperation):
+        print(f"{PREFIX}: WARNING — a dimension score is too large to "
+              f"compute with (a score far outside 0-10?); failing closed "
+              f"with overall=None.", file=sys.stderr)
+        return {"overall": None, "weights": {}}
+
+
+def _build_scores(score_files, weights, expected_ticker=None):
     """Compute weighted BQ score from dimension scores.
 
     ``expected_ticker`` (round-16): when given, a score file whose
@@ -730,10 +750,24 @@ def build_scores(score_files, weights, expected_ticker=None):
     )
 
     return {
-        "overall": round(overall, 1),
+        "overall": _round_overall_half_up(scores, weights),
         **scores,
         "weights": adjusted_weights,
     }
+
+
+def _round_overall_half_up(scores, weights):
+    """Stored overall: the weighted mean in DECIMAL, rounded half-up to 1 dp.
+
+    Each score and weight is taken at its shortest decimal repr, so an exact
+    half stays an exact half. Float arithmetic put 6.15 at 6.1499999999999995
+    and 6.95 at 6.949999999999999, and round(x, 1) stored 6.1 / 6.9 (feedback
+    2026-12-09 TXG, 2026-12-11 RBRK) -- at a band edge (6.45, 7.95) that flips
+    the default recommendation. The caller has already checked finiteness.
+    """
+    num = sum(Decimal(repr(scores[d])) * Decimal(repr(weights[d])) for d in scores)
+    mean = num / sum(Decimal(repr(weights[d])) for d in scores)
+    return float(mean.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
 
 
 def build_dimensions(score_files, expected_ticker=None):
@@ -1147,9 +1181,22 @@ def main():
         default=None,
         help="Dimension weights as comma-separated values (default: 0.35,0.35,0.30)",
     )
+    def _iso_date(raw):
+        # A real calendar day in YYYY-MM-DD, refused at the CLI: the catalyst
+        # prune parses it, `2026-02-30` passed the loader's format check, and
+        # 3.11+ fromisoformat also takes `20260814` / `2026-W33-5`.
+        try:
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+                raise ValueError(raw)
+            datetime.date.fromisoformat(raw)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"not a calendar date: {raw!r}")
+        return raw
+
     parser.add_argument(
         "--date",
         default=None,
+        type=_iso_date,
         help="Analysis date override (YYYY-MM-DD, default: today)",
     )
     parser.add_argument(
@@ -1198,17 +1245,16 @@ def main():
         print(f"{PREFIX}: no score files found, cannot assemble", file=sys.stderr)
         sys.exit(1)
 
-    # HIGH-19: fail closed on <2 dimensions. A valid BQ verdict requires
-    # at least 2 of the 3 dimensions per prompts/score-synthesize.md.
+    # HIGH-19: fail closed on <2 dimensions, early. The staging validation
+    # (load_bq_analysis) then refuses anything short of all 3.
     # The prior behavior (single-dim → warn + emit full verdict) produced
     # overall scores that looked authoritative but came from one pillar.
     if len(score_files) < 2:
         available = ", ".join(sorted(score_files)) or "(none)"
         print(
             f"{PREFIX}: only {len(score_files)}/3 dimensions available "
-            f"({available}) — insufficient for a BQ verdict (per "
-            f"prompts/score-synthesize.md a valid BQ requires \u22652 "
-            f"dimensions). Provide more score files or re-run the skill.",
+            f"({available}) — insufficient for a BQ verdict (bq_analysis.json "
+            f"requires all 3). Provide the missing score files or re-run the skill.",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -1341,6 +1387,24 @@ def main():
         "synthesis": synthesis,
         "dimensions": build_dimensions(score_files, expected_ticker=ticker),
     }
+
+    # Past events never belong in a catalyst calendar
+    # (.claude/rules/anti-hallucination.md). The agents copy the forward
+    # calendar verbatim, so prune deterministically on every tier against
+    # this artifact's own analysis_date (feedback 2026-12-11 RBRK: three
+    # 2026-12-08/09 events in a 2026-12-11 full-tier artifact).
+    _cal = synthesis.get("catalyst_calendar")
+    if isinstance(_cal, list):
+        _pruned = prune_past(
+            _cal, datetime.date.fromisoformat(result["meta"]["analysis_date"]))
+        if len(_pruned) != len(_cal):
+            print(
+                f"{PREFIX}: pruned {len(_cal) - len(_pruned)} catalyst row(s) "
+                f"from synthesis.catalyst_calendar (dated before "
+                f"{result['meta']['analysis_date']}, or not an object)",
+                file=sys.stderr,
+            )
+        synthesis["catalyst_calendar"] = _pruned
 
     # DL3c §3.7.4: propagate cert if any gated artifact was usd_converted.
     # Mixed-mode raise above guarantees the captured cert is representative

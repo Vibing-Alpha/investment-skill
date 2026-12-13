@@ -41,7 +41,12 @@ from scripts.constants import (
     REQUIRED_10Q_ITEMS,
 )
 from scripts.cli_utils import write_output as _cli_write_output
-from scripts.corporate_actions import build_split_record, latest_share_row, share_basis_verdict
+from scripts.corporate_actions import (
+    _BALANCE_SHARE_KEYS,
+    build_split_record,
+    latest_share_row,
+    share_basis_verdict,
+)
 from scripts.cli_utils import write_text_atomic as _cli_write_text_atomic
 from scripts.cli_utils import (
     promote_segmented_on_filing_notes,
@@ -154,6 +159,29 @@ def save_json(data: Dict, path: Path) -> None:
     while business data was half-written.
     """
     _cli_write_output(data, str(path))
+
+
+def _dir_state(output_dir: Path) -> Dict[str, tuple]:
+    """`{name: (inode, mtime_ns, size)}` for each file directly in output_dir.
+
+    Diffed across a run to report the files it actually wrote, whichever
+    module wrote them (adr_profile.json comes from the ADR resolver). The
+    atomic writers replace via a temp file, so a rewrite changes the inode
+    even when content and size do not.
+    """
+    state: Dict[str, tuple] = {}
+    try:
+        entries = list(output_dir.iterdir())
+    except OSError:
+        return state
+    for entry in entries:
+        try:
+            if entry.is_file():
+                st = entry.stat()
+                state[entry.name] = (st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            continue
+    return state
 
 
 def save_text(content: str, path: Path) -> None:
@@ -382,6 +410,20 @@ def _growth_stock_mode_reconciled(
     return detect_growth_stock_mode(metrics_data, financials_data, ticker=ticker)
 
 
+def _share_count_is_weighted_average(financials_data: Dict) -> bool:
+    """True when the count `latest_share_row` returns is a period-weighted
+    average rather than a point-in-time count: the newest balance row is
+    tagged `outstanding_shares_basis: "weighted_average"` (the FMP backfill),
+    or it carries no balance count at all, so `latest_share_row` falls back
+    to the income statement's weighted-average shares."""
+    rows = (financials_data or {}).get("balance_sheets") or []
+    row = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
+    if row.get("outstanding_shares_basis") == "weighted_average":
+        return True
+    return not any(_is_finite_number(row.get(k)) and row.get(k) > 0
+                   for k in _BALANCE_SHARE_KEYS)
+
+
 def _reconcile_market_cap(
     price_data: Dict,
     financials_data: Dict,
@@ -401,7 +443,9 @@ def _reconcile_market_cap(
     so recompute from it when the provider value is missing or diverges
     materially. Mutates `price_data['market_cap']` in place when overriding.
 
-    Returns a reconciliation record (status ∈ consistent|corrected|filled),
+    Returns a reconciliation record (status ∈ consistent|corrected|filled,
+    or skipped with a `reason` when the share count may not be multiplied by
+    the price: a split after it, or — for a fill — a weighted-average count),
     or None when there is not enough data to check (missing price/shares) —
     in which case the provider value is left untouched (fail-safe: never
     fabricate a market cap without both a live price and a share count).
@@ -433,6 +477,7 @@ def _reconcile_market_cap(
     if basis != "ok":
         return {"status": "skipped", "reason": basis, "detail": basis_detail,
                 "shares_as_of": shares_as_of}
+    weighted = _share_count_is_weighted_average(financials_data)
     implied = float(price) * shares
     if not math.isfinite(implied):
         return None
@@ -448,7 +493,7 @@ def _reconcile_market_cap(
                 "divergence_pct": round(divergence * 100, 2),
             }
         price_data["market_cap"] = implied
-        return {
+        record = {
             "status": "corrected",
             "from": provider,
             "to": implied,
@@ -456,6 +501,24 @@ def _reconcile_market_cap(
             "divergence_pct": round(divergence * 100, 2),
             "reason": "provider_market_cap_diverged_from_price_x_shares",
         }
+        if weighted:
+            # The weighted-vs-cover gap measured 8-12%, inside the threshold,
+            # so a cap this far off is stale (MU 44.8%) and the weighted
+            # count is the closer of the two.
+            record["shares_basis"] = "weighted_average"
+        return record
+    # A weighted-average count is not the shares outstanding today: after an
+    # IPO, a stock acquisition or an ATM program it trails the cover count
+    # (TWST 20261208: 62.6M vs 68.2M filled the cap 8% low and rescaled seven
+    # multiples; SPCX 20261210: 11.94bn vs 13.58bn, 12% low). With no provider
+    # cap to check it against, refuse to fill: the cap stays unknown.
+    if weighted:
+        return {"status": "skipped", "reason": "weighted_average_share_count",
+                "detail": (f"the latest share count {shares:,.0f} "
+                           f"({shares_as_of}) is a period-weighted average, "
+                           "not a point-in-time count, so price x shares is "
+                           "not the current market cap"),
+                "shares_as_of": shares_as_of}
     price_data["market_cap"] = implied
     return {
         "status": "filled",
@@ -578,6 +641,8 @@ def _propagate_market_cap_to_metrics(
         "stale_market_cap": stale_cap if _is_finite_number(stale_cap) else None,
         "source": "price_data.market_cap_reconciliation",
     }
+    if reconciliation.get("shares_basis"):
+        record["shares_basis"] = reconciliation["shares_basis"]
     # Always align the cap itself to the reconciled truth.
     metrics_snapshot["market_cap"] = reconciled_cap
 
@@ -1127,7 +1192,7 @@ def _fetch_filing_data_impl(
                 summary["latest_10k"] = {
                     "report_period": report_date,
                     "filing_date": filing_20f.get("filing_date"),
-                    "year": year,
+                    "calendar_year": year,
                     "url": filing_20f.get("url", ""),
                     "accession_number": filing_20f.get("accession_number", ""),
                     "items": mapped_items,
@@ -1176,7 +1241,7 @@ def _fetch_filing_data_impl(
                     summary["latest_10k"] = {
                         "report_period": report_date,
                         "filing_date": filing_20f.get("filing_date"),
-                        "year": year,
+                        "calendar_year": year,
                         "url": filing_20f.get("url", ""),
                         "accession_number": filing_20f.get("accession_number", ""),
                         "items": mapped_api_items,
@@ -1283,7 +1348,7 @@ def _fetch_filing_data_impl(
         summary["latest_10k"] = {
             "report_period": report_date,
             "filing_date": filing_date or latest_10k.get("filing_date"),
-            "year": year,
+            "calendar_year": year,
             "url": latest_10k.get("url", ""),
             "accession_number": accession_10k,
             "items": edgar_items,
@@ -1397,8 +1462,12 @@ def _fetch_filing_data_impl(
             summary["latest_10q"] = {
                 "report_period": report_date,
                 "filing_date": filing_date or latest_10q.get("filing_date"),
-                "year": calendar_year,
-                "quarter": calendar_quarter,
+                # CALENDAR quarter/year of the period end (the FDS
+                # /filings/items query key), NOT the fiscal quarter: S's
+                # 2026-10-31 10-Q is FY2027 Q3 but calendar Q4 2026. The
+                # fiscal label is `fiscal_period` in 02_financial_data.
+                "calendar_year": calendar_year,
+                "calendar_quarter": calendar_quarter,
                 "url": latest_10q.get("url", ""),
                 "accession_number": accession_10q,
                 "items": edgar_items,
@@ -1996,6 +2065,12 @@ def merge_fallback_outcome(
             # pre-existing failed envelope. Otherwise the merged dict
             # has `status="PASSED"` alongside `error_code="rate_limit"`
             # — contradictory observability state.
+            # yfinance fills only EMPTY families; an FDS family whose paging
+            # stopped with a link still set is still short after it, so a
+            # confirmed truncation keeps the category PARTIAL with its error.
+            if (merged.get("status") == "PASSED"
+                    and existing.get("truncated") == "confirmed"):
+                merged["status"] = "PARTIAL"
             if merged.get("status") == "PASSED":
                 merged.pop("error_code", None)
                 merged.pop("error_detail", None)
@@ -2138,6 +2213,7 @@ def _main_impl(
         fetch_company_data,
         fetch_news_data,
         fetch_insider_data,
+        FD_STATEMENT_LIMIT,
         fetch_analyst_estimates,
         fetch_earnings_snapshot,
         fetch_institutional_ownership,
@@ -2170,6 +2246,7 @@ def _main_impl(
     ticker = args.ticker.upper()
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    _dir_state_before = _dir_state(output_dir)
 
     if args.system_date:
         try:
@@ -2458,6 +2535,9 @@ def _main_impl(
                 "balance_count": len(_bal),
                 "cashflow_count": len(_cf),
                 "latest_period": _inc[0].get("report_period") if _inc else None,
+                # Counts alone read as complete; the request beside them
+                # shows a shortfall (S 20261209: 10 of 16, PASSED).
+                "rows_requested": FD_STATEMENT_LIMIT,
             },
         )
         print(
@@ -2524,6 +2604,10 @@ def _main_impl(
             extra_keys={
                 "article_count": news_data.get("count", 0),
                 "latest_date": news_data.get("latest_date"),
+                # Provenance the 03 file already carries (PL 20261210:
+                # source finnhub_fallback in 03, absent here).
+                **({"data_source": news_data["source"]}
+                   if news_data.get("source") else {}),
             },
         )
         print(
@@ -2778,6 +2862,10 @@ def _main_impl(
             extra_keys={
                 "trade_count": insider_data.get("count", 0),
                 "summary": insider_data.get("summary", {}),
+                # The window the summary totals span; `truncated` (from
+                # meta) says whether the provider cut it short.
+                **({"coverage": insider_data["coverage"]}
+                   if isinstance(insider_data.get("coverage"), dict) else {}),
             },
         )
         print(
@@ -2900,6 +2988,8 @@ def _main_impl(
             "fed_history": rates_historical.get("rates", []),
             "fed_history_count": rates_historical.get("count", 0),
         }
+        if isinstance(rates_historical.get("coverage"), dict):
+            macro_rates_data["fed_history_coverage"] = rates_historical["coverage"]
         # Probe 1D: 10Y treasury yield for the CAPM risk-free. Failure is
         # tolerated (extract_fcf falls back to the FED policy rate with a
         # documented proxy warning) — the treasury leg must never fail the
@@ -3889,6 +3979,14 @@ def _main_impl(
         # computed off a lagged cap (see _reconcile_market_cap docstring).
         mc_reconciliation = _reconcile_market_cap(price_data, financials_data, is_adr=is_adr,
                                                   split_record=_split_record)
+        _prior_mc = price_data.get("market_cap_reconciliation")
+        if (mc_reconciliation and mc_reconciliation.get("status") == "consistent"
+                and isinstance(_prior_mc, dict) and _prior_mc.get("status") == "skipped"):
+            # The early check refused a weighted fill before the cap was
+            # backfilled from the metrics snapshot; that cap now checks out,
+            # so the refusal is no longer the final word. An early
+            # correction is kept (this pass then sees it as consistent).
+            price_data.pop("market_cap_reconciliation")
         if mc_reconciliation and mc_reconciliation.get("status") == "skipped":
             price_data["market_cap_reconciliation"] = mc_reconciliation
             print(f"    market_cap NOT reconciled ({mc_reconciliation['reason']}): "
@@ -4080,7 +4178,15 @@ def _main_impl(
     print(f"{'=' * 60}", file=sys.stderr)
     print(f"Final Status: {final_status}", file=sys.stderr)
     print(f"Output Directory: {output_dir}", file=sys.stderr)
-    print(f"Files Created: {2 + 4 + len(filing_content) + 4}", file=sys.stderr)
+    # From disk, not from the category list: a probe that SKIPs filing and
+    # institutional listed 05/08 anyway and omitted adr_profile.json
+    # (SPCX 20261210).
+    _dir_state_after = _dir_state(output_dir)
+    files_created = sorted(
+        name for name, sig in _dir_state_after.items()
+        if _dir_state_before.get(name) != sig
+    )
+    print(f"Files Created: {len(files_created)}", file=sys.stderr)
     if is_adr:
         print(
             f"ADR Stock: category='{company_data.get('category')}', "
@@ -4100,21 +4206,7 @@ def _main_impl(
             k: v.get("status") if isinstance(v, dict) else v
             for k, v in category_statuses.items()
         },
-        "files_created": [
-            "00_validation.json",
-            "01_price_data.json",
-            "02_financial_data.json",
-            "03_company_news.json",
-            "04_insider_data.json",
-            "05_filing_summary.json",
-        ]
-        + [f"05_filing_{k}.md" for k in filing_content.keys()]
-        + [
-            "06_analyst_estimates.json",
-            "07_earnings.json",
-            "08_institutional.json",
-            "09_macro_rates.json",
-        ],
+        "files_created": files_created,
     }
     print(json.dumps(summary, indent=2))
 

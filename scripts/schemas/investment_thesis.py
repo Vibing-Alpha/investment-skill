@@ -86,7 +86,7 @@ class InvestmentThesis:
     # un-anchorable.
     expected_return: float | None    # percent (1.04 = 1.04%); None = not computable
     max_downside: float       # percent (always <= 0)
-    capital_efficiency: float | None # dimensionless ratio; neg for bearish; None = not computable
+    capital_efficiency: float | None # ER>0: ER/|MD| ratio; ER<=0: ER itself (percent); None = not computable
     thesis_conviction: str    # enum {high, medium, low}
     thesis_statement: str
     conditions_entry_attractive_if: tuple[str, ...]
@@ -246,15 +246,16 @@ def validate_investment_thesis(data: Mapping[str, Any]) -> InvestmentThesis:
     # stays required — a technical-structure proxy is a real value regardless.
     er = _optional_bounded_float(data, "", "expected_return", _ER_MIN, _ER_MAX)
     md = _require_float(data, "", "max_downside", _MD_MIN, _MD_MAX)
-    # Strictly negative: a 0% floor is not a valid downside, and CE = ER/|MD| is
-    # computed downstream (scripts.thesis.compute_thesis_ce), so md==0 would be a
+    # Strictly negative: a 0% floor is not a valid downside, and CE = ER/|MD|
+    # (for ER > 0) is computed downstream (scripts.thesis.compute_thesis_ce), so md==0 would be a
     # divide-by-zero. The prompt instructs a technical-structure floor below the
     # current price (always negative). Verified backward-compatible: 0/20 live
     # artifacts have max_downside==0.
     if md == 0:
         raise SchemaError(_ARTIFACT, "max_downside",
                           "must be strictly negative (a 0% floor is not a valid "
-                          "downside; CE = ER/|max_downside| would divide by zero)")
+                          "downside; CE = ER/|max_downside| for a positive ER would "
+                          "divide by zero)")
     ce_v = _require(data, "", "capital_efficiency")
     if ce_v is None:
         ce: float | None = None
@@ -263,14 +264,14 @@ def validate_investment_thesis(data: Mapping[str, Any]) -> InvestmentThesis:
                           f"expected number or null, got {type(ce_v).__name__}")
     else:
         ce = float(ce_v)
-        # Note: CE = ER / |max_downside|. Bearish thesis (ER < 0) produces
-        # negative CE — legitimate per prompts/evaluate-thesis.md:248 and
-        # observed in 8/11 live artifacts. Validate only finiteness.
+        # Note: CE = ER/|max_downside| for ER > 0 and CE = ER for ER <= 0
+        # (scripts.thesis.compute_thesis_ce). A bearish thesis produces a
+        # negative CE — legitimate. Validate only finiteness.
         if not math.isfinite(ce):
             raise SchemaError(_ARTIFACT, "capital_efficiency",
                               f"value {ce} must be finite")
 
-    # Cross-field invariant: ER and CE travel together. CE = ER/|max_downside|,
+    # Cross-field invariant: ER and CE travel together. CE is derived from ER,
     # so CE is not-computable exactly when ER is. The evaluate-thesis prompt
     # states this ("they travel together"); enforce it here so the schema — not
     # just the prompt — is the contract boundary (parity with max_downside being
@@ -279,7 +280,7 @@ def validate_investment_thesis(data: Mapping[str, Any]) -> InvestmentThesis:
         raise SchemaError(
             _ARTIFACT, "capital_efficiency",
             "expected_return and capital_efficiency must both be null or both "
-            "be numbers (CE = ER/|max_downside|, so CE is not-computable exactly "
+            "be numbers (CE is derived from ER, so CE is not-computable exactly "
             f"when ER is); got expected_return={er!r}, capital_efficiency={ce!r}")
 
     thesis_raw = _require(data, "", "thesis")

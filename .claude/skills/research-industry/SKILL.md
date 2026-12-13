@@ -45,7 +45,7 @@ harness Read path, and every subagent-dispatch path in this skill. If this block
 non-zero (multiple candidate roots, or no repo found), show its stderr to the user and
 **STOP** — run nothing else.
 
-If it prints a `stock-v7: WARNING — version skew` line, relay that warning to the user verbatim and continue — it is advisory only (the installed plugin and the clone are at different versions; it tells the user which half to update), never a stop.
+If it prints a `stock-v7: WARNING — version skew` line, relay that warning to the user verbatim and continue — it is advisory only (the installed plugin and the clone are at different versions; it tells the user which half to update), never a stop. When it says `plugin STALE`, the body you are running is older than the scripts: Read the clone's `.claude/skills/research-industry/SKILL.md` and follow it for the remaining steps.
 
 ```bash
 # --- resolver-core ---   (byte-identical to scripts/templates/root_resolver.sh — Task 5 enforces)
@@ -604,9 +604,10 @@ prose that may contain $ or backticks, which an unquoted heredoc would
 silently expand>
 RI_DELTA_SECTION_EOF
 
+# One expansion per word: zsh does not word-split a multi-word :+ alternative.
 "$PYBIN" -m scripts.delta.append_changelog \
     --ticker "industry/$SLUG" \
-    ${PRIOR_DIR:+--prior "$PRIOR_DIR/summary.changelog.md"} \
+    ${PRIOR_DIR:+--prior} ${PRIOR_DIR:+"$PRIOR_DIR/summary.changelog.md"} \
     --current "$REPORT_DIR/summary.changelog.md" \
     --delta-section "$DELTA_FILE" \
     || { echo "FATAL: append_changelog failed — summary.changelog.md was NOT updated. The staging file at $DELTA_FILE is left in place (the rm below is skipped); fix what the error above names and re-run this block." >&2; exit 1; }

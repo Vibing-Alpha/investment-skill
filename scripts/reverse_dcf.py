@@ -209,6 +209,12 @@ def solve_implied_growth(
             "note": note,
             "discount_rate_used": discount_rate,
             "terminal_growth_used": terminal_growth,
+            # Same input echo as the in-range branch (feedback 2026-12-10
+            # NET: the agent had to infer the horizon to recompute the DCF
+            # value at the bound).
+            "projection_years": projection_years,
+            "base_fcf_per_share": round(base_fcf_per_share, 6),
+            "current_price": round(current_price, 2),
             "sensitivity": sensitivity,
         }
         if sensitivity_brackets:

@@ -218,7 +218,7 @@ For each holding and watchlist candidate with analysis data:
    window.** Compare the two: when the current price has drifted materially from
    the thesis price, the realized move has already consumed (or worsened) the
    stated ER, so do NOT treat the recorded ER/CE as current. Re-read them against
-   today's price, say so in the ticker's rationale, and set
+   today's price (CE = ER/|max_downside| when ER > 0, CE = ER when ER <= 0), say so in the ticker's rationale, and set
    `data_freshness_warning` on that decision.
    **Technical-timing freshness — use run-day indicators for the gate.** The
    thesis's `entry_favorability`, `technical_levels`, RSI/MACD/Bollinger and
@@ -313,9 +313,14 @@ OR-branch collapse the reasoning moves below forbid (move 2).
   `cluster_hold.run` or `breakout_hold.consecutive_market_sessions_above` —
   never counted by eye off a chart.
 - A `cluster_hold.status` of `unavailable` with a non-empty `missing_windows`
-  is NOT a failed leg — the ticker is simply too young for one of the
-  `[20, 50, 200]` windows. Record the leg unavailable; never score it against
-  the ticker. The same holds for an `unavailable` `ma_hold` leg.
+  is NOT a failed leg — the gap-free closing history is too short for one of
+  the `[20, 50, 200]` windows: a young ticker, or a vendor gap in a mature one.
+  Record the leg unavailable; never score it against the ticker. The same
+  holds for a `cluster_hold` that is `unavailable` with an empty
+  `missing_windows` (a missing session inside the run), and for an
+  `unavailable` `ma_hold` leg, which carries no `missing_windows` and cannot
+  say which of the two causes applies. An `unavailable` `breakout_hold` is
+  not a confirmed support, whether or not it names a `breakout_level`.
 - `ticker_indicator_status[T].compacted_interior_bars > 0` means the run-day
   indicator block for that ticker was computed over a series with a dropped
   bar. The block COMPACTS the hole rather than spanning it, so a rolling window
@@ -338,8 +343,9 @@ OR-branch collapse the reasoning moves below forbid (move 2).
   not treat any leg as exempt — an earlier version of this paragraph named two
   as safe on a measurement that had barely exercised them.
 - `breakout_hold` is a SEPARATE fact from `closing_high_status`: the latter
-  says the anchor session printed a new closing high, the former says an
-  EARLIER breakout is still surviving above its frozen level today. A ticker
+  says the anchor session printed a new closing high, the former says a
+  breakout (possibly on the anchor session itself) is still surviving above
+  its frozen level today. A ticker
   can hold an old breakout without printing a new high, and print a new high
   with no prior episode to hold. Cite whichever one your claim rests on.
 - Two repair legs are un-contracted: **no field supplies** 更高低点结构 (a
@@ -557,7 +563,9 @@ After per-ticker analysis:
    against.
 2. **Prioritization** — If multiple tickers need action, prioritize
    by urgency (thesis breaks > constraint violations > opportunities)
-   and capital efficiency (higher CE gets capital first).
+   and capital efficiency (higher CE gets capital first). Rank a negative-ER
+   name by its ER, not its stored CE: a thesis written before CE = ER for
+   ER <= 0 stored ER/|max_downside| there, which ranks a deeper downside better.
 3. **Conflict resolution** — If buying two stocks in the same sector
    would breach concentration limits, which gets priority? Explain
    your reasoning.

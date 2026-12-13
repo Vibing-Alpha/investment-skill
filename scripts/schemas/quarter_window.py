@@ -11,6 +11,7 @@ Two helpers:
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from datetime import date
@@ -1159,10 +1160,15 @@ _CUMULATIVE_RATIO_SLACK = 0.5
 
 def _is_positive_finite(value: object) -> bool:
     """True only for a real, finite, strictly-positive number.
-    Rejects bool (bool is an int subclass), NaN, Inf, numeric strings."""
+    Rejects bool (bool is an int subclass), NaN, Inf, numeric strings, and
+    an int too large for a float (valid JSON; `float()` would raise)."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
-    return value == value and value not in (float("inf"), float("-inf")) and value > 0
+    try:
+        value = float(value)
+    except OverflowError:
+        return False
+    return math.isfinite(value) and value > 0
 
 
 def attested_ytd_basis(window) -> Optional[str]:
@@ -1405,6 +1411,25 @@ def detect_cumulative_cash_flow(window, *, fx_converted: bool = False) -> Option
         f"aggregates over this window would double-count earlier "
         f"quarters."
     )
+
+
+def cumulative_flagged_periods(window, *, fx_converted: bool = False) -> frozenset:
+    """report_periods of the rows in `window` the D&A probe reads as
+    year-to-date; empty when nothing is flagged or the probe cannot run
+    (FX-converted windows included, as in `detect_cumulative_cash_flow`).
+
+    The probe judges each row against ONE window's fiscal-Q1 baseline. A
+    later window that sums the same row may hold only the next fiscal year's
+    Q1, against which the row reads under
+    its bar -- MSFT 20261210: D&A 24.582B (FY25-Q4) is 11.7x its own year's
+    Q1 but 2.52x FY26-Q1, so three windows summing it were judged clean.
+    Consumers collect these periods across every window and suppress each
+    window containing one.
+    """
+    if fx_converted:
+        return frozenset()
+    rows = list(window or ())
+    return frozenset(rows[idx].report_period for idx, *_ in _probe_flags(rows))
 
 
 def _probe_flags(rows) -> list:

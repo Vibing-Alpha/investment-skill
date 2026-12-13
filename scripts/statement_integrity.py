@@ -20,6 +20,21 @@ the local corpus of 41 stored reports):
    13,236M -> 7,977M while `deposit_liabilities` goes null -> 14,286M. It is
    a field-mapping shift, not a business event.
 
+Added 2026-12-11 (field runs of 2026-12-09/10, each measured against the 74
+stored `02_financial_data.json` before it shipped; numbers at each constant):
+
+4. **Another company's rows under the same ticker.** SAIL mixes 3 rows filed
+   by its predecessor (CIK 1627857) with 7 of the current registrant (CIK
+   2030781); `statement_basis_boundaries` was `[]`.
+5. **A net income its own components do not reach.** IRDM 2026-09-30: a
+   103.9M after-tax remeasurement gain in 106.9M of net income carried ROE
+   to 28% and a +192% EPS "beat"; PANW 2026-10-31 does not tie by 914M.
+6. **A debt column that goes null while the debt is still there.** PL:
+   `total_debt` 462M, then null on three rows beside a live $460M
+   convertible.
+7. **"Not checked" reading as "clean".** SPCX's FMP rows carry no
+   `form_type`, so the basis checks skipped every row and reported `[]`.
+
 DESIGN — surface evidence, never a verdict. Same contract as
 `scripts/anomaly.py`, settled there over three cold-review rounds and
 recorded again in `.claude/skills/score-business/gotchas.md`: a threshold
@@ -55,6 +70,8 @@ Written into `02_financial_data.json` as `data_quality`, beside
 """
 from __future__ import annotations
 
+import math
+import re
 from typing import Any, Dict, List, Mapping, Optional
 
 # Columns whose sign is fixed by reporting convention rather than by the
@@ -94,6 +111,32 @@ _PERIODIC_FORM_TYPES = frozenset({
     "10-K", "10-Q", "20-F", "40-F", "6-K", "11-K",
 })
 
+# The REGISTRANT's CIK, from the EDGAR archive path of the filing a row came
+# from. Not the accession-number prefix: that is the CIK of whoever SUBMITTED
+# the filing, very often a filing agent (0001628280 Workiva, 0001193125
+# Donnelley, 0000950170 Toppan Merrill). Measured 2026-12-11 over 74 stored
+# `02_financial_data.json`: 11 carry more than one accession prefix within a
+# family and 10 of those are filing agents; the `filing_url` CIK differs
+# within a family in exactly one — SAIL, the real predecessor entity.
+_FILER_CIK_RE = re.compile(r"/edgar/data/0*(\d+)/")
+
+# |net_income - (operating_income + nonoperating_income_expense
+#   - income_tax_expense)| as a share of the row's revenue, above which the
+# row is reported. Measured 2026-12-11 over the 386 rows in the stored corpus
+# that carry all five fields: the residual is continuous from 0 to 12.9% of
+# revenue — BE sits at 5-13% on every quarter, NOW at ~4%, ATI at ~3%: what a
+# provider files under `nonoperating` differs by issuer — and the next value
+# is 26.5%. Every row above the gap is either a disclosed one-time item that
+# the components omit (IRDM 2026-09-30 42.3%, the Aireon remeasurement gain;
+# TWST 2025-06-30 50.9%, a 48.9M gain on sale of a business) or a row whose
+# components cannot be reconciled at all (PANW 2026-10-31 26.5%, COHR
+# 2026-08-13's operating_income of -1,898M on 1,806M revenue).
+# Since 2026-12-12 the compared share divides by max(revenue,
+# |operating_income|) — a tiny-revenue, large-loss quarter otherwise flags a
+# routine residual; the same 12 corpus rows flag. The emitted
+# `gap_pct_of_revenue` stays the plain revenue share.
+_NI_BRIDGE_GAP_SHARE_OF_REVENUE = 0.20
+
 
 def _finite(v: Any) -> Optional[float]:
     """Finite float, else None. Booleans are REJECTED, not coerced: a bool in
@@ -103,7 +146,7 @@ def _finite(v: Any) -> Optional[float]:
         return None
     try:
         f = float(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if f != f or f in (float("inf"), float("-inf")):
         return None
@@ -141,7 +184,7 @@ def _as_date(v: Any):
     ):
         try:
             return parse(raw)
-        except ValueError:  # fail-open-ok: an unparseable period is reported as unknown, never assumed — every caller treats None as "not comparable" (excluded from the sign series and from the snapshot-lag count)
+        except ValueError:  # fail-open-ok: an unparseable period is reported as unknown, never assumed — every caller treats None as "not comparable" (excluded from every dated check — signs, snapshot lag, bridge, debt dropout, duplicate labels)
             continue
     return None
 
@@ -176,6 +219,16 @@ def _base_form_type(raw: Any) -> Optional[str]:
     if not s:
         return None
     return s.split("/", 1)[0].strip()
+
+
+def _filer_cik(row: Mapping) -> Optional[str]:
+    """Registrant CIK from the row's `filing_url`, leading zeros stripped,
+    else None. See `_FILER_CIK_RE` for why not the accession prefix."""
+    url = row.get("filing_url")
+    if not isinstance(url, str):
+        return None
+    m = _FILER_CIK_RE.search(url)
+    return m.group(1) if m else None
 
 
 def _sign_name(v: float) -> str:
@@ -369,11 +422,52 @@ def _detect_basis_boundaries(payload: Mapping) -> List[Dict]:
                     "beside periodic filings. Line items can be mapped to "
                     "different labels on either side of that boundary, so a "
                     "field's apparent jump across it may be a mapping shift "
-                    "rather than a business event (SPCX: `deferred_revenue` "
-                    "13,236M -> 7,977M while `deposit_liabilities` goes null "
-                    "-> 14,286M). Verify any cross-boundary trend against the "
+                    "rather than a business event (SPCX, Financial Datasets "
+                    "rows fetched 2026-08: `deferred_revenue` 13,236M -> "
+                    "7,977M while `deposit_liabilities` goes null -> "
+                    "14,286M). Verify any cross-boundary trend against the "
                     "filing before scoring it, and do not build a growth rate "
                     "across it without saying you did."
+                ),
+            })
+
+        by_filer: Dict[str, List[Dict]] = {}
+        for r in rows:
+            cik = _filer_cik(r)
+            if cik is not None:
+                by_filer.setdefault(cik, []).append(r)
+        if len(by_filer) > 1:
+            def _span(fr):
+                # Range from dated rows only; an undateable row still makes
+                # its filer a filer, it just has no date to report.
+                ds = [r.get("report_period") for r in fr
+                      if _as_date(r.get("report_period")) is not None]
+                return (ds[0], ds[-1]) if ds else (None, None)
+            out.append({
+                "kind": "filer_entity_change",
+                "family": family,
+                "filers": [
+                    {"cik": cik,
+                     "rows": len(fr),
+                     "first_report_period": span[0],
+                     "last_report_period": span[1]}
+                    for cik, fr in by_filer.items()
+                    for span in (_span(fr),)
+                ],
+                "note": (
+                    "Rows in this series were filed by more than one SEC "
+                    "registrant (the CIK in each row's `filing_url`). Check "
+                    "the filings for which it is. A predecessor company — a "
+                    "re-IPO, a spin-off, a reused ticker — describes a "
+                    "different business and capital base (SAIL: the "
+                    "predecessor's rows carry ~94M shares against ~560M): "
+                    "build no trend across it, use the current registrant's "
+                    "rows and say which you excluded. The same business "
+                    "under a new or co-registrant CIK (holding-company "
+                    "reorganization, redomicile, a combined parent and "
+                    "operating-partnership filing) is not a reason to "
+                    "exclude rows. Null dates mean the filer's rows carry no "
+                    "parseable period."
                 ),
             })
 
@@ -427,6 +521,251 @@ def _detect_basis_boundaries(payload: Mapping) -> List[Dict]:
     return out
 
 
+def _basis_coverage(payload: Mapping) -> Dict:
+    """How many rows each basis check could NOT read, per family.
+
+    2026-12-11 SPCX: FMP-fallback rows carry no `form_type` (and its balance
+    and cash rows no `filing_url`), so both checks above silently skip them
+    and `statement_basis_boundaries == []` reads as "checked, clean". Absence
+    is still not a boundary — this says how much was not looked at.
+    """
+    fams = ("income_statements", "balance_sheets", "cash_flows")
+    return {
+        "rows_without_form_type": {
+            fam: sum(1 for r in _dict_rows(payload, fam)
+                     if _base_form_type(r.get("form_type")) is None)
+            for fam in fams
+        },
+        "rows_without_filer_cik": {
+            fam: sum(1 for r in _dict_rows(payload, fam)
+                     if _filer_cik(r) is None)
+            for fam in fams
+        },
+        "note": (
+            "Rows the `statement_basis_boundaries` checks could not read: "
+            "without `form_type` a registration-statement row cannot be "
+            "told from a periodic one, and without a filer CIK a "
+            "predecessor entity's row cannot be told from the current "
+            "registrant's. A non-zero count means an empty "
+            "`statement_basis_boundaries` is NOT evidence the series is "
+            "clean for those rows — it was not checked. Treat a trend "
+            "across them as unverified."
+        ),
+    }
+
+
+def _detect_net_income_bridge_gaps(payload: Mapping) -> tuple:
+    """Rows whose own components do not reach their `net_income`.
+
+    Evidence, not a verdict: the residual can be a disclosed one-time item
+    the provider left out of `nonoperating_income_expense`, a discontinued
+    operation, or a mis-mapped field, and which it is cannot be settled from
+    the row. What the row CAN say is that its net income contains something
+    its operating and non-operating lines do not — so any ratio built on it
+    (ROE, net margin, EPS growth, P/E, an EPS surprise) carries that item.
+    Threshold and measurement: `_NI_BRIDGE_GAP_SHARE_OF_REVENUE`.
+
+    Returns (gaps, coverage). Coverage counts the rows the bridge could not
+    compute: FMP-fallback rows carry no `nonoperating_income_expense`, and on
+    a `mixed_unrepairable` currency set the components are in different
+    currencies — an empty `gaps` must not read as "checked, clean" there.
+    """
+    out: List[Dict] = []
+    rows = [r for r in _chronological(_dict_rows(payload, "income_statements"))
+            if _as_date(r.get("report_period")) is not None]
+    ccy = payload.get("currency_consistency")
+    if isinstance(ccy, Mapping) and ccy.get("status") == "mixed_unrepairable":
+        return [], _bridge_coverage(0, len(rows), mixed_currency=True)
+    from scripts.schemas.quarter_window import row_matches_period
+    checked = 0
+    for r in rows:
+        # The gaps are read as QUARTERS; an annual or TTM row sharing Q4's
+        # date would list a second gap under the same report_period. Only
+        # rows known to be quarterly are bridged; the rest are unchecked.
+        if not row_matches_period(r, "quarterly"):
+            continue
+        ni = _finite(r.get("net_income"))
+        oi = _finite(r.get("operating_income"))
+        nonop = _finite(r.get("nonoperating_income_expense"))
+        tax = _finite(r.get("income_tax_expense"))
+        rev = _finite(r.get("revenue"))
+        if None in (ni, oi, nonop, tax, rev) or rev <= 0:
+            continue
+        bridge = oi + nonop - tax
+        gap = ni - bridge
+        share = abs(gap) / rev
+        pct = round(share * 100, 2)
+        # Scale the threshold by the larger of revenue and the operating
+        # line: on a 2M-revenue, 60M-loss quarter a routine 0.6M minority
+        # interest is 30% of revenue. Corpus: the same 12 rows flag.
+        scaled = abs(gap) / max(rev, abs(oi))
+        if not all(math.isfinite(x) for x in (bridge, gap, share, pct,
+                                                 scaled)):
+            continue
+        checked += 1
+        if scaled <= _NI_BRIDGE_GAP_SHARE_OF_REVENUE:
+            continue
+        out.append({
+            "report_period": r.get("report_period"),
+            "net_income": ni,
+            "bridge": bridge,
+            "gap": gap,
+            "gap_pct_of_revenue": pct,
+            "note": (
+                "`operating_income + nonoperating_income_expense - "
+                "income_tax_expense` does not reach this row's "
+                f"`net_income`; the gap is above "
+                f"{_NI_BRIDGE_GAP_SHARE_OF_REVENUE:.0%} of the quarter's "
+                "revenue or operating income, whichever is larger. Net income carries an item its components do not "
+                "show — often a one-time gain or loss (IRDM 2026-09-30: an "
+                "after-tax remeasurement gain of 103.9M on 106.9M of net "
+                "income), sometimes a row that does not tie at all. Find "
+                "the item in the filing before quoting any figure built on "
+                "this quarter's net income: ROE, net margin, EPS and EPS "
+                "growth, P/E, PEG, the earnings surprise, and the provider's "
+                "`metrics_snapshot` ratios. If it is non-recurring, say so "
+                "and use the figure without it, tagged [Filing:] / [Calc:] "
+                "— except an EPS surprise, which is judged only on an actual "
+                "and a consensus of one basis."
+            ),
+        })
+    return out, _bridge_coverage(checked, len(rows) - checked)
+
+
+def _bridge_coverage(checked: int, unchecked: int, *,
+                     mixed_currency: bool = False) -> Dict:
+    return {
+        "rows_checked": checked,
+        "rows_unchecked": unchecked,
+        "note": (
+            ("Statement rows mix currencies (`currency_consistency` is "
+             "`mixed_unrepairable`), so no row's bridge was computed. "
+             if mixed_currency else "")
+            + "`rows_unchecked` rows are rows not known to be quarterly, "
+            "rows without positive "
+            "revenue, or rows lacking a bridge component (FMP-fallback "
+            "rows carry no `nonoperating_income_expense`) or a usable "
+            "value. A non-zero count means an empty "
+            "`net_income_bridge_gaps` is NOT evidence those quarters' net "
+            "income ties — they were not checked."
+        ),
+    }
+
+
+def _detect_debt_field_dropouts(payload: Mapping) -> List[Dict]:
+    """`total_debt` null on the latest row(s) after a non-zero value.
+
+    2026-12-11 PL: 462,480,000 through 2026-01-31, null on the three later
+    rows while a $460M convertible was still outstanding — null read as zero
+    overstates net cash by the whole convertible. Measured over the 74 stored
+    artifacts: 6 carry a trailing null after a populated value; SAIL's
+    earlier value is 0.0 (nothing to lose) and is excluded, the other five
+    (PL, TWST, TXG, two P) are reported. `current_debt` /
+    `non_current_debt` are deliberately not scanned on their own: they drop
+    out beside a still-populated `total_debt` on CRWD, OKTA, RKLB, ATI and
+    EME, where nothing a net-debt computation reads is missing.
+    """
+    # Several rows can share a date (an annual and a quarterly row, FDS page
+    # duplicates). Judge each DATE, and where its rows disagree — two
+    # registrants, or two different debt values — assert nothing: input
+    # order must never decide which one the result reports.
+    groups: Dict[Any, List[Dict]] = {}
+    for r in _dict_rows(payload, "balance_sheets"):
+        d = _as_date(r.get("report_period"))
+        if d is not None:
+            groups.setdefault(d, []).append(r)
+    if not groups:
+        return []
+
+    def _one(values):
+        s = set(values)
+        return s.pop() if len(s) == 1 else None
+
+    dates = sorted(groups)
+    # A second filer CIK anywhere in the family is the evidence that a
+    # predecessor exists; without it, unattributed rows (FMP backfill beside
+    # FDS) are this registrant's own history (stored P/20260810).
+    family_ciks = {c for g in groups.values()
+                   for c in (_filer_cik(r) for r in g) if c is not None}
+    null_periods: List[Any] = []
+    last = None
+    anchor_cik = None
+    for d in reversed(dates):
+        g = groups[d]
+        ciks = {c for c in (_filer_cik(r) for r in g) if c is not None}
+        if len(ciks) > 1:
+            return []
+        # Walk back through one registrant only — the nearest known filer
+        # CIK: a predecessor entity's debt is not this company's gone missing.
+        if ciks:
+            cik = next(iter(ciks))
+            if anchor_cik is None:
+                anchor_cik = cik
+            elif cik != anchor_cik:
+                break
+        # Where the date names its registrant, only that registrant's rows
+        # speak for its debt; an unattributed row beside them does not.
+        speakers = [r for r in g if _filer_cik(r) is not None] or g
+        vals = {v for v in (_finite(r.get("total_debt")) for r in speakers)
+                if v is not None}
+        if len(vals) > 1:
+            return []
+        if not vals:
+            null_periods.append(d.isoformat())
+            continue
+        if anchor_cik is not None and not ciks and len(family_ciks) > 1:
+            # A value no filer CIK vouches for, behind a known registrant,
+            # may be a predecessor's: assert nothing.
+            return []
+        last = (d.isoformat(), vals.pop())
+        break
+    if not null_periods or null_periods[0] != dates[-1].isoformat():
+        return []
+    if last is None or last[1] == 0:
+        return []
+
+    # mixed_unrepairable: total_debt is USD (H-block), the liabilities
+    # columns are native — their residual has no currency to state.
+    ccy = payload.get("currency_consistency")
+    mixed_currency = (isinstance(ccy, Mapping)
+                      and ccy.get("status") == "mixed_unrepairable")
+
+    def _unallocated(r):
+        tl, cl, ncl = (_finite(r.get(f)) for f in (
+            "total_liabilities", "current_liabilities",
+            "non_current_liabilities"))
+        if None in (tl, cl, ncl):
+            return None
+        if mixed_currency:
+            return None
+        u = tl - cl - ncl
+        # Non-finite residuals are unknown, and -0.0 is written as 0.0 so
+        # the JSON does not depend on which row came first.
+        # Negative = the provider double-counts a line: not an amount.
+        return (u + 0.0) if math.isfinite(u) and u >= 0 else None
+    latest_g = groups[dates[-1]]
+    unallocated = _one(_unallocated(r) for r in (
+        [r for r in latest_g if _filer_cik(r) is not None] or latest_g))
+    return [{
+        "field": "total_debt",
+        "last_reported_period": last[0],
+        "last_reported_value": last[1],
+        "null_periods": list(reversed(null_periods)),
+        "latest_unallocated_liabilities": unallocated,
+        "note": (
+            "`total_debt` was reported as non-zero and is null on the "
+            "latest row(s). A null is NOT zero: do not compute net cash, "
+            "enterprise value or leverage as if the debt were repaid. "
+            "`latest_unallocated_liabilities` is total_liabilities minus "
+            "current and non-current liabilities on the latest row — an "
+            "amount the provider did not place in either (PL: 449.5M, the "
+            "carrying value of its convertible); null means unknown. "
+            "Take the debt from the "
+            "filing, tagged [Filing:], or mark leverage `unknown`."
+        ),
+    }]
+
+
 def detect_statement_integrity(
     financial_output: Mapping, *, ticker: str,
 ) -> Dict:
@@ -438,9 +777,12 @@ def detect_statement_integrity(
     """
     if not isinstance(financial_output, Mapping):
         financial_output = {}
+    bridge_gaps, bridge_coverage = _detect_net_income_bridge_gaps(
+        financial_output)
     return {
         # Rows whose `report_period` will not parse, per family. They are
-        # excluded from the sign series and from the snapshot-lag count
+        # excluded from every dated check (signs, snapshot lag, bridge, debt
+        # dropout, duplicate labels)
         # (they cannot be ordered), so say how many rather than dropping
         # them silently.
         "undateable_rows": {
@@ -454,4 +796,8 @@ def detect_statement_integrity(
             financial_output),
         "statement_basis_boundaries": _detect_basis_boundaries(
             financial_output),
+        "statement_basis_coverage": _basis_coverage(financial_output),
+        "net_income_bridge_gaps": bridge_gaps,
+        "net_income_bridge_coverage": bridge_coverage,
+        "debt_field_dropouts": _detect_debt_field_dropouts(financial_output),
     }

@@ -336,6 +336,37 @@ def _link_or_copy(src: Path, dst: Path, prefer_copy: bool) -> str:
     return "copy"
 
 
+def _tracked_by_git(root: Path, tree: Path) -> bool:
+    """True when git tracks files under `tree` — i.e. this is a PUBLISHED clone,
+    where the publish-bake committed `.agents/skills/` and the plugin
+    `skills/` tree as copy-mode files (in the dev repo both are gitignored).
+    Replacing tracked copies with symlinks dirties the clone: `update apply`
+    (`git pull --ff-only`) then refuses every release that touches a skill,
+    and a symlinked plugin tree loses its baked `--expected-min` (feedback
+    2026-12-10, v1.25.0: 32 `D` + 2 `M` after `make setup`). Not a repo →
+    False (the caller's mode stands). A repo whose git cannot answer (git
+    missing, `dubious ownership` on a mount another user owns, a timeout)
+    counts as tracked: copy mode only costs a re-sync, a wrong symlink
+    blocks every update."""
+    in_repo = (root / ".git").exists()
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "--", tree.relative_to(root).as_posix()],
+            capture_output=True, text=True, encoding="utf-8", timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        if in_repo:
+            print(f"distribute: git could not list {tree.name} ({e}); keeping copy mode",
+                  file=sys.stderr)
+        return in_repo
+    if r.returncode != 0:
+        if in_repo:
+            print(f"distribute: git ls-files failed ({r.stderr.strip()[:200]}); "
+                  "keeping copy mode", file=sys.stderr)
+        return in_repo
+    return bool(r.stdout.strip())
+
+
 def _write_json_atomic(obj: object, path: Path) -> None:
     write_text_atomic(json.dumps(obj, indent=2, ensure_ascii=False) + "\n", path)
 
@@ -410,6 +441,7 @@ def sync_plugin(root: Path, prefer_copy: bool, *, quiet: bool = False) -> int:
         return 1
 
     plugin_skills = root.joinpath(*PLUGIN_SKILLS_DIR)
+    prefer_copy = prefer_copy or _tracked_by_git(root, plugin_skills)
     # fully managed by us → remove + recreate for idempotency (mirrors .agents/)
     if plugin_skills.exists():
         shutil.rmtree(plugin_skills)
@@ -461,6 +493,7 @@ def sync(root: Path, hosts: list[str], prefer_copy: bool, *, quiet: bool = False
         return 1
 
     agents_skills = root.joinpath(*AGENTS_SKILLS_DIR)
+    prefer_copy = prefer_copy or _tracked_by_git(root, agents_skills)
     # .agents/skills is fully managed by us → remove + recreate for idempotency.
     if agents_skills.exists():
         shutil.rmtree(agents_skills)

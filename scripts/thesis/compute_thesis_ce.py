@@ -1,6 +1,7 @@
 """Compute the orchestrator-owned `capital_efficiency` on investment_thesis.json.
 
-CE = expected_return / |max_downside| is a pure, deterministic function of two
+CE = expected_return / |max_downside| when ER > 0, and CE = ER when ER <= 0.
+It is a pure, deterministic function of two
 fields the synthesis agent already produces. Leaving the division to the LLM
 made CE LLM-trusted arithmetic — and that drifts: a live 2026-05-22 MRVL
 artifact stored `capital_efficiency=0.37` while `ER/|MD| = -17.6/47.0 = -0.37`
@@ -11,8 +12,13 @@ downstream here, NOT by the agent.
 
 Contract:
 - ER is None (not-computable valuation) -> CE is None. CE travels with ER
-  (CE = ER/|MD|, so CE is not-computable exactly when ER is).
-- ER finite + MD a finite non-zero number -> CE = round(ER/|MD|, 4).
+  (CE is derived from ER, so CE is not-computable exactly when ER is).
+- ER > 0 + MD a finite non-zero number -> CE = round(ER/|MD|, 4).
+- ER <= 0 + MD a finite non-zero number -> CE = round(ER, 4). Dividing a
+  negative ER by |MD| made a DEEPER downside rank BETTER (TWST 20261208:
+  ER=-13.02 gave CE=-0.177 at MD=-73.54 but -0.2761 at MD=-47.15), so a
+  bearish CE is the ER itself, in percent. Every positive CE still ranks
+  above every negative one.
 - ER finite but MD unusable (None / 0 / non-finite) -> CE None here; the
   schema's max_downside gate (SKILL.md Step 6.4) then fails the run with a
   clear max_downside error. We do NOT crash on a bad MD (defensive), and we do
@@ -49,7 +55,7 @@ def _finite_number(x: Any) -> bool:
 def compute_ce(
     expected_return: Any, max_downside: Any, *, ndigits: int = 4
 ) -> float | None:
-    """Deterministic capital efficiency CE = ER / |max_downside|.
+    """Deterministic capital efficiency: ER / |max_downside| if ER > 0, else ER.
 
     Returns None when ER is None (not computable), or when max_downside is
     unusable for division (None / 0 / non-finite / wrong-type) — in the latter
@@ -64,7 +70,10 @@ def compute_ce(
     if not _finite_number(max_downside) or max_downside == 0:
         # MD unusable for division — schema rejects MD; CE undefined.
         return None
-    ce = round(expected_return / abs(max_downside), ndigits)
+    if expected_return <= 0:
+        ce = round(expected_return, ndigits)
+    else:
+        ce = round(expected_return / abs(max_downside), ndigits)
     if not math.isfinite(ce):
         # |max_downside| so small the ratio overflowed to inf — an
         # economically absurd denominator. Honor the float|None contract

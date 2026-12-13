@@ -58,7 +58,14 @@ data without re-emitting tags — the tags live in the JSON they render.
 
 Additional constraints:
 - Catalyst dates must come from API or WebSearch, never model memory
-- Data older than 7 days requires a freshness warning
+- A fetched API snapshot (prices, estimates) fetched more than 7 days
+  before the analysis requires a freshness warning; so does a time-sensitive
+  WebSearch figure (consensus, estimate, price) published more than 7 days
+  before it, and company guidance once a newer release has replaced it. WebSearch reference
+  figures (market share, TAM, penetration) are judged by publication date
+  instead: say a figure is stale, with its publication date, past the window
+  the prompt using it sets for that figure (research-industry: ~18 months for
+  TAM / CAGR), or past 12 months when it sets none for it
 - WebSearch queries must use current year, never hardcoded dates
 - Tables must include interpretation (not just raw numbers)
 - Past events (date < today) must be excluded from catalyst calendars
