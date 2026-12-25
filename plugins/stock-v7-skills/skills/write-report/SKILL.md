@@ -4,8 +4,8 @@ description: |
   Turn a stock's ALREADY-COMPUTED analysis into a readable, decision-ready
   investment report (Markdown). Use this skill when the user has run
   /score-business and/or /investment-thesis on a ticker and now wants the
-  full human-readable write-up — not the thin auto-summary, but a report that
-  carries the reasoning chain so a human can read it top-to-bottom and trust it.
+  full human-readable write-up with the reasoning chain, not the thin
+  auto-summary.
   Trigger phrases: "写报告", "生成报告", "完整报告", "深度报告", "把分析写成报告",
   "出个 writeup", "investment report", "write up TICKER", "full report on TICKER",
   "give me the report", "可读的报告", "research report for".
@@ -62,11 +62,10 @@ done
 case "${STOCK_V7_HOME:-}" in /*) [ -z "$ROOT" ] && ROOT="$STOCK_V7_HOME";; esac   # env override seam — ABSOLUTE only (relative/~ is ignored, mirroring resolve_root's fail-closed; nothing can set it persistently in Cowork)
 if [ -z "$ROOT" ]; then
   # Cowork (ephemeral cwd): glob the clone under USER mounts only (exclude outputs/uploads + dot-folders),
-  # verify the composite repo marker (a stray dir merely NAMED stock-v7 must not count — round-11),
+  # verify the composite repo marker (a stray dir merely NAMED stock-v7 must not count),
   # then realpath-dedup (symlinked mounts → same real dir must NOT count as multiple roots).
   # TWO layouts, because a mount is whatever HOST FOLDER the user picked: the repo may be the mount
-  # ITSELF (they picked the clone: /sessions/<id>/mnt/stock-v7 — field report 2026-09-07, which the
-  # one-depth glob missed and cost every skill its root) or a child of it (they picked the parent:
+  # ITSELF (they picked the clone: /sessions/<id>/mnt/stock-v7) or a child of it (they picked the parent:
   # /sessions/<id>/mnt/<sel>/stock-v7). At mount depth the NAME is not required — it is the user's
   # folder name, not ours (a clone of the published `investment-skill` repo is not called stock-v7);
   # the composite marker is the identity check, and it is what makes dropping the name safe.
@@ -90,7 +89,7 @@ fi
 cd "$ROOT" 2>/dev/null || { echo "stock-v7: run the setup skill first" >&2; exit 1; }
 printf 'STOCK_V7_ROOT=%s\n' "$PWD"   # Step 0 EMITS the resolved abs root (post-cd $PWD) for the agent to capture
 PYBIN="$PWD/.venv/bin/python"; [ -x "$PYBIN" ] || PYBIN="$PWD/.venv/Scripts/python.exe"; [ -x "$PYBIN" ] || PYBIN=python3
-"$PYBIN" -m scripts.version_skew --expected-min "1.26.0" || true   # skew WARNING only (installed plugin vs clone) — never gates; placeholder baked to the release VERSION by the publish-time sync. Run this line VERBATIM — never substitute a version for the placeholder: unsubstituted it exits 0 silently, a guessed one prints a real-looking skew WARNING built from nothing, and the clone's OWN VERSION is the worst of the three — it compares equal by construction, so it exits 0 with no output and reads exactly like a clean check (feedback 2026-09-01)
+"$PYBIN" -m scripts.version_skew --expected-min "1.27.0" || true   # skew WARNING only (installed plugin vs clone) — never gates; placeholder baked to the release VERSION by the publish-time sync. Run this line VERBATIM — never substitute a version for the placeholder: unsubstituted it exits 0 silently, a guessed one prints a real-looking skew WARNING built from nothing, and the clone's OWN VERSION is the worst of the three — it compares equal by construction, so it exits 0 with no output and reads exactly like a clean check
 ```
 
 ## Step 0: Validate ticker, locate the latest analyzed run

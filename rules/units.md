@@ -93,28 +93,32 @@ These fields MUST have the stated unit across producer + consumer:
 ## DL3c post-FX-conversion convention
 
 After `scripts.fx_apply.apply_fx_conversion` rewrites statement rows in
-place (cycle-8 F1 + cycle-15 F-15-1/F-15-2):
+place (cycle-8 F1 + cycle-15 F-15-1/F-15-2). Only the columns its caller
+names are converted, so never hand it rows that are saved or read again as
+statements: pass a copy (`fetch.py` H4/H5).
 
 | Row tag | Meaning | Producer | Reader |
 |---|---|---|---|
 | `currency: "USD"` | row was retagged after FX conversion | `apply_fx_conversion` Step 7 | downstream USD-only consumers |
-| `_pre_conversion_currency` | internal audit-only — original local currency before mutation | `apply_fx_conversion` Step 7 | **NO production reader** (Pattern AD HIGH) |
+| `_pre_conversion_currency` | internal audit-only — original local currency before mutation | `apply_fx_conversion` Step 7 | **NO production reader** (Pattern AD HIGH), one exception below |
 | `fx_rate_usd_per_local` (cert window) | per-quarter rate emitted at cert level only | `scripts.fx_apply._build_cert_block` | typed loader `scripts.schemas.fx_window` |
 
-**Post-conversion field naming rule:** every money field that flows
-through `apply_fx_conversion` Step 7 is converted to USD in place — there
-is no separate `_usd`-suffixed variant. The fact of conversion is
-recorded in the row's `currency = "USD"` tag PLUS the artifact-root
-`currency_conversion` cert block. Downstream consumers should treat the
-12 master-list field names (`revenue`, `net_income`, `free_cash_flow`,
-etc.) as USD when `currency_conversion.basis == "usd_converted"` (cert
-present) OR when the artifact carries `_dl3c_version: 1` with no cert
-(USD-native, invariant 7).
+**Post-conversion field naming rule:** a converted money field keeps its
+name; there is no `_usd`-suffixed variant. The conversion is recorded in
+the row's `currency = "USD"` tag PLUS the artifact-root
+`currency_conversion` cert block; an artifact with `_dl3c_version: 1` and
+no cert converted nothing (invariant 7). Each producer converts only the
+columns it names, on its own working rows. A saved amount is in the
+`currency` of its row, unless a mixed-currency marker
+(`currency_consistency`) says otherwise.
 
 **`_pre_conversion_currency` is an internal write-only tag:** any
 production code outside `scripts/fx_apply.py` reading this field is a
 Pattern AD HIGH finding. The escape `# pre-conversion-currency-read-ok:
-<reason>` is reserved for the audit/debug-only path.
+<reason>` is reserved for the audit/debug-only path and one exception:
+`_mixes_currencies` in `scripts/statement_integrity.py` reads the tag's
+PRESENCE, to refuse a comparison across two currencies. Never read it to
+pick a rate or convert an amount.
 
 ### KNOWN ISSUE — a bottom-line-only corrupt quarter has no detector signal
 
@@ -127,19 +131,15 @@ On MRAAY (unsponsored ADR, JPY statements, FMP fallback) the quarter
 ended 2025-09-30 carries `net_income`, `net_cash_flow_from_operations`
 and `capital_expenditure` each **exactly 1/148.5944** of true — the
 reciprocal of that quarter's OWN DL3c window rate — while `revenue` and
-`operating_income`, sibling fields of the same 12-field master set, were
-converted exactly once. `anomalous_quarters` was an **empty array**.
-Published `corrected_pe` 82.963 against a restated 56.09: a ~48%
+`operating_income` of the same quarter were converted exactly once.
+`anomalous_quarters` was an **empty array**. Published `corrected_pe` 82.963 against a restated 56.09: a ~48%
 overstatement that reached `bq_analysis.json` and `summary.md`.
 
 **This is not a mis-gated check — it is a defect class with no signal.**
-`detect_anomalous_quarters` has two signals and neither can fire:
-`revenue` on the corrupt row is correct, so revenue-QoQ is correctly
-silent; and the gross-margin signal is correctly disabled by
-`fetch.py`'s `margin_reliable=False` on `mixed_unrepairable`, because
-`gross_profit` is native JPY against a USD `revenue` (ratio 6357% —
-forcing it on flags all 15 quarter transitions, pure noise). `net_income`,
-OCF and capex are **not detector inputs at all**.
+`detect_anomalous_quarters` reads revenue QoQ and gross margin. Both are
+correct on the corrupt row; `net_income`, OCF and capex are **not detector
+inputs at all**. (Since 2026-12-25 the saved rows stay in the filing
+currency, so the gross-margin signal does run on such a ticker.)
 
 **The direction is not bounded**, unlike issue #6: understated earnings
 overstate P/E and understate FCF yield, but the same row understates
@@ -149,9 +149,8 @@ agents caught it independently; the pipeline contributed nothing.
 
 **Fixing it is money-path work** (FX + TTM aggregation) and needs the
 full rigor path. Candidate direction, deliberately not implemented: a
-**net-margin signal** (`net_income / revenue`) is currency-safe exactly
-where the gross-margin signal is not, since both fields are in the DL3c
-USD master set — but it needs threshold calibration against real
+**net-margin signal** (`net_income / revenue`), which reads the affected
+column — but it needs threshold calibration against real
 cyclical swings and genuine loss-making quarters first.
 
 Whether the extra division is ours (`apply_fx_conversion` applied twice)

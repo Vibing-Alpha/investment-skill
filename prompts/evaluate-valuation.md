@@ -23,42 +23,51 @@ profile from `bq_analysis.json`:
 | Profitable growth | P/E, Forward P/E, PEG, EV/EBITDA, FCF Yield | Full toolkit — these companies have real earnings to normalize against |
 | Mature cash-cow | P/E, FCF Yield, Dividend Yield, EV/EBITDA | Cash return metrics matter most when growth is no longer the story |
 
-Determine the profile from BQ data: profitability sub-score, growth quality
-sub-score, industry scope, and key_metrics (gross_margin, fcf_margin, etc.).
-A company can span profiles — a profitable grower with heavy assets may use
-methods from both rows 3 and 2.
+Always compute the methods of Fair Value Range rule 1, in the row or not; the
+table adds the lenses of the wider analysis. Determine the profile from BQ data:
+profitability sub-score, growth quality sub-score, industry scope, and
+key_metrics (gross_margin, fcf_margin, etc.). A company can span profiles — a
+profitable grower with heavy assets may use methods from both rows 3 and 2.
 
 ### DL3c currency provenance — read before computing multiples
 
-If `bq_analysis.json` carries a `currency_conversion` block at root with
-`basis == "usd_converted"`, the per-share metrics underlying your valuation
-(fcf_per_share, eps, revenue_per_share) have been FX-converted from a
-non-USD reporting currency. Three rules apply:
+The price and the market cap are in USD unless `snapshot.currency` of
+`01_price_data.json` says otherwise. The statement rows of
+`02_financial_data.json` are in the currency of their own `currency` tag. A
+`currency_conversion` cert covers the figures its producer emitted, not those
+rows, and a missing cert proves nothing about them: read `currency` on the rows.
 
-1. **Multiples remain USD-quoted** — price is in USD, per-share metrics
-   are now USD-converted. Ratios like P/E, P/FCF are dimensionally
-   consistent. Compute them normally.
-2. **Disclose the conversion basis** in your valuation output: add a
-   `currency_basis` field with value `"usd_converted_from_<source_currency>"`
-   (e.g., `"usd_converted_from_JPY"`). This signals downstream consumers
-   that spot-rate volatility is an extra risk vector.
-3. **Add a row to your reasoning section** noting the conversion: "Per-share
-   metrics converted from `<source_currency>` at FX window `<window dates>`
-   [API: bq_analysis.currency_conversion, fx_source + window]. Multiples
-   comparable to USD peers." — the cert carries exactly `basis`,
-   `source_currency`, `fx_source`, `window`; cite those. The FX rate
-   arrived via the pipeline's API channel (yfinance), so NEVER restate it
-   as a `[WebSearch: ...]` tag (no real search happened, and fabricated
-   bindings fail strict validation).
+**Rows not in USD: one rule for EVERY hand calculation in this prompt**
+(multiples, `net_debt`, the EV bridge, per-share amounts, scenario targets).
+Never divide an amount in one currency by, or add it to, an amount in another. After the ADR guard below, in this order:
 
-If `basis == "usd_native"` or no `currency_conversion` block (legacy
-pre-DL3c artifact): proceed without modification.
+1. Use the USD values the fetch computed: `00_validation.json` →
+   `categories.eps_validation.eps_consistency.adr_valuation_correction`, when
+   its `correction_status` is `applied`: `corrected_pe`, `corrected_pb`,
+   `corrected_ps`, `corrected_ev_ebitda`, `corrected_ev_revenue` (their EV is
+   cap + debt − cash).
+2. Convert any other amount with the rate of its OWN report date: the row of
+   `currency_conversion.window[]` with that `date`, field
+   `fx_rate_usd_per_local`, in `historical_multiples.json`, `fcf_inputs.json`
+   or that correction block. Multiply each quarter by its own rate before you
+   sum; a balance-sheet amount takes the rate of its own date.
+3. No rate for that date: leave the method out with that reason. Never use the
+   rate of another date.
 
-The full cert (`basis`, `source_currency`, `fx_source`, `window`) is
-preserved at the bq_analysis.json layer; the synthesis (evaluate-thesis)
-prompt propagates it forward to investment_thesis.json. You do not need
-to copy the cert here — your valuation prompt's job is to surface the
-**implication** of the cert for the reader of valuation.md.
+A `currency_consistency` block with `status: "mixed_unrepairable"` means the
+tags do not hold: use neither those rows nor a corrected value built on them.
+
+When a value you use was converted, by you or by a producer:
+
+- Add a `currency_basis` field with value `"usd_converted_from_<source_currency>"`
+  (e.g., `"usd_converted_from_JPY"`). It tells downstream consumers that
+  spot-rate volatility is an extra risk vector.
+- Add a row to your reasoning section: "Converted from `<source_currency>` at FX
+  window `<window dates>` [API: <the file with the cert>, currency_conversion
+  fx_source + window]. Multiples comparable to USD peers." The cert carries
+  exactly `basis`, `source_currency`, `fx_source`, `window`; cite those. NEVER
+  restate the rate as a `[WebSearch: ...]` tag: no search happened. Do not copy
+  the cert itself: evaluate-thesis carries it forward from `bq_analysis.json`.
 
 Exclude inapplicable methods explicitly with a reason. This transparency
 prevents downstream consumers from wondering why P/E is missing.
@@ -76,12 +85,13 @@ the latest fundamentals:
 - **ADR guard (check FIRST)**: read `data/adr_correction.json`. If
   `needs_ratio_correction: true`, the quote is USD-per-ADR while balance-sheet
   `outstanding_shares` are ORDINARY shares — `price × shares` is wrong by the
-  ADR ratio. Use the file's corrected values (`corrected_pe/pb/ps/...`,
-  `market_cap_used`, `adr_ratio`) instead of deriving your own; never multiply
-  an ADR price by ordinary share count. If the file has no corrected values,
-  the correction was refused, and `00_validation.json` →
-  `categories.eps_validation.eps_consistency.adr_valuation_correction.skip_reason`
-  says why. Only the implied-ratio refusal ("… is not a deposit ratio") can be
+  ADR ratio. Use the corrected values instead of deriving your own; never
+  multiply an ADR price by ordinary share count. This file holds
+  `corrected_pe`, `corrected_eps` and `adr_ratio`; `00_validation.json` →
+  `categories.eps_validation.eps_consistency.adr_valuation_correction` holds
+  `corrected_pb`, `corrected_ps`, `corrected_ev_ebitda`, `corrected_ev_revenue`
+  and `market_cap_used`, or the `skip_reason` when the correction was refused.
+  Only the implied-ratio refusal ("… is not a deposit ratio") can be
   repaired, by a deposit ratio you source from the filing or a bound
   WebSearch. Any other reason (currency, period basis, missing fields) is not
   fixed by a ratio: the per-ADR multiples are unavailable, with that reason.
@@ -89,24 +99,65 @@ the latest fundamentals:
   (balance sheet `outstanding_shares`). This equals the reconciled
   `market_cap` whenever a `market_cap_reconciliation` block with `status`
   `corrected` or `filled` is present (a `skipped` block means the
-  reconciliation refused — read its `reason`); if no such block exists, do
-  not trust the raw snapshot `market_cap` without first verifying
+  reconciliation refused — read its `reason`). A `filled_from_profile` block
+  means price × shares was not usable (`refused`, when present, says why; with
+  `reason: share_count_below_company_cap` the reported share count leaves out
+  part of the company): `current_market_cap` is `snapshot.market_cap` of
+  `01_price_data.json`, the company profile's current quote. If no such block
+  exists, do not trust the raw snapshot `market_cap` without first verifying
   `market_cap ≈ price × shares`. A row tagged `outstanding_shares_basis:
   "weighted_average"` is not a period-end count: do not multiply it by the
   price — use the filing cover-page share count (`[Filing:]`); without one,
-  use the snapshot `market_cap` and call it approximate (the
-  `weighted_average` rule below). Never use the pre-reconciliation cap.
+  use that same `snapshot.market_cap` and call it approximate (the
+  `weighted_average` rule below). Exception: with `reason:
+  share_count_below_company_cap` that `snapshot.market_cap` stands; no share
+  count replaces it. Never use the pre-reconciliation cap.
+  Leave out of a cover count the issued shares whose performance or market
+  condition is not met, and state their number. Search for the EPS note of the
+  same filing, which names them; when you do not find it, say that the count may
+  include such shares.
 - Before any `price × shares` or `price / TTM EPS` calculation, read
   `data/share_basis.json`. If it is missing, treat both verdicts as not `ok`.
-  If `verdict` is not `ok`, do not compute market cap, P/S, P/B or EV/EBITDA
-  by hand; if `pe_verdict` is not `ok`, do not compute P/E by hand. The
+  If `verdict` is not `ok`, do not compute market cap, P/S, P/B or any EV
+  multiple by hand; if `pe_verdict` is not `ok`, do not compute P/E by hand. The
   current price and the reported share count or EPS may be on different
-  split bases. Report those multiples as unavailable and quote `detail` /
-  `pe_detail`. When `verdict` is not `ok`, also do not use any
+  split bases, or the count may be far below the company's own cap. Report
+  those multiples as unavailable and quote `detail` / `pe_detail`. When
+  `verdict` is not `ok`, also do not use any
   `02_financial_data.json` → `metrics_snapshot` field listed in
   `metrics_snapshot.market_cap_reconciliation.fields_rescaled`: an earlier
   fetch rescaled those from the same `price × shares`, so they carry the same
-  basis error.
+  basis error. Exception: when `01_price_data.json` →
+  `snapshot.market_cap_reconciliation.status` is `filled_from_profile`, that
+  cap is not `price × shares`. The re-priced fields are usable, and so is that
+  cap over a company total (revenue, equity, EBITDA); per-share figures and
+  P/E still follow the two verdicts.
+- `metrics_snapshot.basis_check.status: "mismatch"` means the snapshot's
+  per-share figures are in another currency or share unit than the statements.
+  The fields in `withheld_fields` were removed: do not rebuild them from the
+  snapshot; compute from the statements, or for an ADR use the corrected
+  values of the ADR guard. `"unchecked"` is not a pass. With a `reason`
+  (a split after the period), the snapshot's per-share figures may be on two
+  share bases: do not use its P/E, PEG, EPS, book value or FCF per share, or
+  `current_from_api.pe`, as a value or a cross-check, even if `fields_rescaled`
+  lists them. Its P/S, P/B and EV multiples (totals over the cap) stay usable,
+  except for an ADR whose `01_price_data.json` has no market cap: use none of
+  them.
+- `02_financial_data.json` → `data_quality.debt_contradictions`: when the row
+  you take `total_debt` from is listed and `disputed_amount` (in that row's
+  `currency`) is above 2% of the market cap in the same currency, do not
+  compute EV or `net_debt` from that row, nor use a corrected ADR or re-priced
+  EV multiple built on it. Take the debt from the filing (`[Filing:]`). Leave
+  the EV methods out, with that reason, only when the filing extracts and your
+  search give no amount. Leave them out too when the two currencies differ and
+  there is no `currency_conversion` cert.
+- When `bq_analysis.json` or a filing names an acquisition closed after the
+  balance-sheet date and above 2% of the market cap, set no EV or P/S target
+  on a forecast that includes the business or may include it: the reported
+  `net_debt` leaves out its price, and P/S counts no debt. Use a P/E target, or a
+  forecast without the business; with neither, the scenario target is null. With
+  or without a deal, name each capital move after that date, with its amount,
+  beside every target.
 - `P/S = current_market_cap / TTM_revenue`, `P/B = current_market_cap /
   total_equity`, `EV/EBITDA = (current_market_cap + net_debt) / TTM_EBITDA`,
   `P/E = current_price / TTM_EPS`.
@@ -122,17 +173,15 @@ the latest fundamentals:
 
 If `01_price_data.json` carries a `snapshot.market_cap_reconciliation`
 block (nested under `snapshot`, NOT at the root; status
-`corrected`/`filled`), the producer fixed the lagged cap AND propagated the
-fix into `metrics_snapshot` — which then carries its own
-`market_cap_reconciliation` block. **Read that block's `fields_rescaled`
-list: it names exactly which multiples were re-priced to the current cap.**
-A field IN the list is current — use it directly or as a cross-check, and do
-NOT scale it again. A field NOT in the list (or `multiples_rescaled: false`,
-where NOTHING was re-priced — the producer had no usable old cap to form a
-ratio) was left AS-IS and may be inconsistent with the reconciled
-`market_cap` beside it: do not use that stale multiple; recompute it from
-primaries (the formulas above) instead. The cap and, when finite,
-`enterprise_value` themselves are always aligned.
+`corrected`/`filled`/`filled_from_profile`), the producer fixed that file's
+cap. The fix reached `metrics_snapshot` only when that object carries its own
+`market_cap_reconciliation` block; without one, no multiple was re-priced.
+**Read that block's `fields_rescaled` list.** A field IN the list and not in
+`basis_check.withheld_fields` is current — use it directly or as a
+cross-check, and do NOT scale it again. A field NOT in the list (or
+`multiples_rescaled: false`, where NOTHING was re-priced) was left at the old
+cap: do not use it; recompute it from primaries (the formulas above). With that
+block, the cap is aligned; `enterprise_value` only if `ev_ratio` is not null.
 
 Whenever `metrics_snapshot.market_cap_reconciliation.shares_basis` is
 `weighted_average` — with or without a record in the price file — the
@@ -155,8 +204,9 @@ already does by withholding `current_from_api`.
 Your own derivation above stays the primary read, but when a clean TTM is
 unavailable (e.g. a gapped quarterly window with no standalone fiscal Q4) AND
 `period == "ttm"`, the reconciled snapshot multiple is the best available
-current value. Tag a value you compute `[Calc: current_price ×
-shares / ...]`; tag a reconciled snapshot value
+current value. Tag a value you compute with the cap you used: `[Calc:
+current_price × shares / ...]`, or `[Calc: snapshot.market_cap / ..., from
+01_price_data]` for a profile cap; tag a reconciled snapshot value
 `[API: 02_financial_data, metrics_snapshot (market-cap reconciled)]`.
 
 ## Multiples Analysis
@@ -172,8 +222,8 @@ isolation is meaningless — context is everything.
    Access: `summary.<method>.min`, `.median`, `.max`, `.span_days`, `.data_points`.
    **Label the band by its ACTUAL span** — read `span_days`/`data_points` and
    say e.g. "~1Y band (364d, 5 pts)"; never call it a "2Y range" by default.
-   A short band (span < ~600d or < 6 pts) is a WEAK anchor — say so and
-   weight the peer/absolute anchors up accordingly.
+   A short band (span < 600d or < 6 pts) is no anchor for `mid` (rule 2 of
+   Fair Value Range): say so.
    `summary.<method>.current` is the band's NEWEST point — the multiple at
    the latest filing anchor's price (`current_basis: "latest_filing_anchor"`,
    priced on `current_anchor_date`, a close date estimated from the weekly
@@ -200,7 +250,7 @@ isolation is meaningless — context is everything.
 
    **A median that EQUALS the current observation is not an anchor.** Compare
    `summary.<method>.median` against your run-day multiple: when they are
-   equal, "fair value = the historical median" is arithmetically "fair
+   equal at two decimals, "fair value = the historical median" is arithmetically "fair
    value = today's price", and reporting it as an independent anchor
    manufactures agreement out of a tautology. It happens on a steadily
    re-rating stock, where the median is a point on the way through rather
@@ -227,11 +277,12 @@ isolation is meaningless — context is everything.
      adjusted onto the current share basis while those quarters' share counts
      are not, so their market cap would be wrong by that factor. The band is
      then SHORTER than its date range suggests — count the entries in
-     `quarterly_detail`, say how many you have and over what span, and treat
-     anything under ~6 points as a weak anchor rather than a median to revert
-     to. One or two points is not a band at all; say so and drop the
-     self-historical anchor. `status: error` with `failure_kind`
-     `share_count_basis_unverified` (a split after the newest share count) or
+     `quarterly_detail`, say how many you have and over what span. Rule 2
+     of Fair Value Range says how many points an anchor for `mid` needs. One or
+     two points is not a band at all; say so and drop the self-historical
+     anchor. `status: error` with `failure_kind`
+     `share_count_basis_unverified` (`error` says which: a split after the
+     newest share count, or a count far below the company's own cap) or
      `split_history_unknown` means the own-history anchor is unavailable for
      every method.
 
@@ -245,7 +296,8 @@ isolation is meaningless — context is everything.
    without context are dangerous — a premium to peers is justified if growth
    or margins are superior.
    Access: `medians.<method>` for peer median; `peers.<TICKER>.multiples.<method>`
-   for individual peer values.
+   for individual peer values; `subject.forward_eps` for this company's own
+   forward EPS on the same basis.
 
    **`resolved_as` records are audit-only — NEVER a valuation input.** A
    peer record carrying `resolved_as` was resolved through the exchange-
@@ -269,7 +321,7 @@ isolation is meaningless — context is everything.
    it for `implied_fair_value.at_peer_median`, and lower `confidence`. Only
    `n >= 3` medians qualify as peer anchors. This is comparability
    transparency, not a substitute for your own judgment about which peers
-   belong in the cohort. A peer listed in `ps_to_ev_revenue_outliers` has a
+   fit a scenario. A peer listed in `ps_to_ev_revenue_outliers` has a
    P/S-to-EV/Revenue ratio (≈ market cap / EV) its net cash or debt may not
    explain; if it does not, suspect that peer's data basis and say so.
 
@@ -282,9 +334,7 @@ isolation is meaningless — context is everything.
    - Set `confidence` to `"low"`.
    - Omit `at_peer_median` from `implied_fair_value` (or set it to null with a
      `divergence_note` explaining the uncertified-peer-median caveat).
-   - In `convergence.fair_value_range`, widen the `low`-to-`high` spread by at least 50%
-     (if the peer-anchored spread was W, the uncertified spread becomes at least 1.5 × W,
-     keeping `mid` unchanged) [Cx-R11-K9: generic arithmetic, no concrete numerics].
+   - Take no value for `mid` from this median.
 
    If `medians_currency == "USD"`: proceed normally.
 
@@ -294,13 +344,11 @@ isolation is meaningless — context is everything.
    run published a `forward_pe` median of 270.72 across peers spanning
    23.35 to 1414.29 (60.6x), and a `ps` median of 9.44 across 2.56 to
    243.99 (95.3x) — a bimodal cohort with no member anywhere near the
-   middle. When `max_to_min_ratio` is large (roughly >3x on a mature
-   cohort, and any bimodal split however wide), the median is a summary
-   statistic, not an anchor: name the two clusters, say which one the
-   subject belongs to, and either anchor within that cluster or drop
-   `at_peer_median` and lower `confidence`. `null` means a single
-   contributor — no spread exists. The producer emits no usability verdict
-   on purpose; that judgment is yours.
+   middle. When `max_to_min_ratio` is above 3 (the ratio decides, not the
+   shape of the cohort), the median is a summary statistic, not an anchor:
+   drop `at_peer_median`, lower `confidence`, name the two clusters and say
+   which one the subject belongs to. That cluster's own median may serve a
+   scenario. `null` means a single contributor — no spread exists.
 
    **`ps_to_ev_revenue_outliers` — read it before quoting a `ps` or
    `ev_revenue` median.** It lists peers whose P/S-to-EV/Revenue ratio sits
@@ -309,11 +357,12 @@ isolation is meaningless — context is everything.
    which, and the producer removes the peer from no median it otherwise
    belongs to (a non-USD peer is still outside `medians`). Name each listed
    peer. Give a cause only with a sourced reason (a balance-sheet figure, a
-   merger, a filing); otherwise say the cause is unknown. A median that
-   includes a listed peer is not a firm anchor: say so and lower confidence
-   in it; a listed peer outside that median does not touch it. A median
+   merger, a filing); otherwise say the cause is unknown. For a median that
+   includes a listed peer, say so and lower confidence; a listed peer outside
+   that median does not touch it. Such a median still sets `mid` when rule 2 of
+   Fair Value Range accepts it: its spread is then within 3x. A median
    you recompute without the peer is a `[Calc:]` over the
-   peers you keep, and it still needs `n >= 3`. An older run has no such
+   peers you keep; it still needs `n >= 3` and serves scenarios only. An older run has no such
    field: nothing was checked, so do not read its absence as "no outliers".
 
    **`cross_currency_ratio_medians` — the same cohort WITHOUT the currency
@@ -324,8 +373,8 @@ isolation is meaningless — context is everything.
    and it still excludes suffix-resolved peers — that exclusion is an
    identity argument, not a currency one.
 
-   Use it as a SEPARATELY NAMED cross-market anchor, never as a silent
-   substitute for `medians`. It earns its place when the USD-only cohort
+   Use it as a SEPARATELY NAMED cross-market anchor for scenarios and
+   context, never as a silent substitute for `medians`. It earns its place when the USD-only cohort
    has collapsed: one stored run left `medians_sample_size == 1` on every
    metric after three Asian peers were filtered out, and the cross-market
    `forward_pe` was 4.09 against the single-peer 6.13. When you use it,
@@ -380,31 +429,44 @@ Mixing bases across comparisons invalidates the analysis.
 ### Implied Fair Value
 
 For each method, compute the implied stock price at the historical median
-and at the peer median. This converts abstract multiples into concrete
-dollar values that converge (or diverge) into a fair value range.
+and at the peer median. Where rule 2 of Fair Value Range refuses the anchor,
+the value is `null`.
 
-**Formula depends on the basis of the multiple** — do NOT apply one
-formula blindly across methods:
+Scale today's price by the anchor over today's multiple. The denominator, share
+unit and currency then cancel:
 
-- **Per-share multiples** (P/E, P/S, P/B, forward_P/E):
-    `implied_price = anchor_multiple * current_per_share_value`
-    where `current_per_share_value` = EPS, revenue/share, book/share, etc.
-    DO NOT divide by shares again — the `per_share` is already baked in.
+- **Per-share multiples** (P/E, P/S, P/B, forward P/E):
+    `implied_price = current_price * anchor / today's multiple`
+    Trailing P/E: against the self-historical band, today's P/E is
+    `market_cap / TTM net income`, as the producer computes it; against the
+    peers, `current_price / TTM diluted EPS`.
 
-- **Enterprise multiples** (EV/EBITDA, EV/Revenue, EV/Sales):
-    `implied_EV = anchor_multiple * current_total_basis_value`  (e.g. total EBITDA)
-    `implied_equity = implied_EV - net_debt`  (`net_debt` on the anchor's
-    cash basis where it is known — for the self-historical band, its
-    `ev_cash_basis`)
-    `implied_price = implied_equity / shares_outstanding`
+    `current` in the output is today's multiple against the peers. When today's
+    multiple against the band is another figure (share count, cash basis), write
+    it as `historical.today`.
+
+- **Enterprise multiples** (EV/EBITDA, EV/EBIT, EV/Revenue):
+    `implied_price = current_price * (anchor / today's multiple * EV - net_debt) / market_cap`
+    EV, `net_debt` and today's multiple are on the anchor's cash basis: for the
+    self-historical band, its `ev_cash_basis`; for the peer median, cash plus
+    short-term investments (the provider's enterprise value). A result ≤ 0 is
+    no value.
+
+- Match like with like: a trailing anchor with today's trailing multiple, a
+  forward anchor with today's forward multiple. For forward P/E, today's multiple
+  is `current_price / subject.forward_eps`, both that field and the peer medians
+  from `peer_multiples.json`: one consensus source on both sides. When
+  `subject.forward_eps` is null or absent, forward P/E has no value; no other EPS
+  replaces it (`errors`, when present, names the reason). A trailing
+  multiple on a forecast is a scenario, not an implied fair value.
 
 - **Yield-based** (FCF yield, earnings yield, div yield):
     `implied_price = current_per_share_flow / anchor_yield`
     (e.g. FCF/share ÷ target FCF yield)
 
 The `[Calc: ...]` source tag MUST identify which formula variant was used
-(e.g. `[Calc: per_share: median_PE * TTM_EPS]` or
-`[Calc: enterprise: median_ev_ebitda * TTM_EBITDA - net_debt, then /shares]`).
+(e.g. `[Calc: per_share: price * median_PE / current_PE]` or
+`[Calc: enterprise: price * (median_ev_ebitda / current_ev_ebitda * EV - net_debt) / market_cap]`).
 
 ## Reverse DCF
 
@@ -490,6 +552,11 @@ Check `fcf_inputs.json` for `warnings` — they flag known reliability issues:
 - **Beta warnings**: If beta_source is "default" or has short-history warnings,
   the WACC and therefore the implied growth rate carry additional uncertainty.
   Note the sensitivity range from `reverse_dcf.json`.
+  On a `low beta` warning, state both rates that it names. If `reverse_dcf.json`
+  has a `sensitivity`, quote its highest-WACC entry as the direction, and say
+  that the rate at beta 1.0 is outside that range only when it is. Derive no
+  growth rate for the rate at beta 1.0. Do not replace the rate by your own
+  choice.
 
 For cyclical companies (memory, commodities, industrials): trailing FCF at
 cycle peak vastly overstates sustainable cash generation. If the BQ analysis
@@ -511,12 +578,13 @@ with null would raise a non-zero CLI error. The null signals that
 - `fcf_selection_reason == "shares_unavailable"` — state machine
   picked a valid TTM but the balance sheet is missing or
   `outstanding_shares` is non-positive, so per-share conversion failed
-- `fcf_selection_reason == "share_count_basis_unverified"` — a stock split
-  is dated after the share count the per-share conversion would use. Price
-  history is split-adjusted; the reported share count may not be, so TTM FCF
-  per share would be off by the split factor. Quote the `errors` entry
-  (it names the split date and ratio). The per-share lens is unavailable
-  until a filing dated after the split; this says nothing about the business
+- `fcf_selection_reason == "share_count_basis_unverified"` — the reported
+  share count does not fit the price. Quote the `errors` entry; it names one
+  of two causes. A stock split is dated after the count: price history is
+  split-adjusted, the count may not be. Or price × the count is far below the
+  company's own cap: the count leaves out a share class or a recent issue. The
+  per-share lens is unavailable (after a split, until a filing dated after
+  it); this says nothing about the business
 - `fcf_selection_reason == "split_history_unknown"` — the split history
   is missing (a price file written before the split record existed) or does
   not reach back to the share count's date, so per-share conversion is not
@@ -548,10 +616,17 @@ with null would raise a non-zero CLI error. The null signals that
   later (EME) no longer flagged it. Say that a re-run after a few days is expected to
   clear it, rather than presenting the gap as lasting.
 
+Skip it too when `snapshot.currency` of `01_price_data.json` is not `USD`:
+`fcf_per_share` is in USD, so the growth rate would be wrong. The
+orchestration then writes no `reverse_dcf.json`; do not run
+`scripts.reverse_dcf` yourself. The stub's `reason` is
+`quote_not_usd: <the currency>` and its `source`
+`[API: 01_price_data.json, snapshot.currency]`.
+
 Emit the reverse_dcf section of your valuation output as the stub below.
-`reason`: when `status == "error"`, the joined `errors` list (the
+`reason`, for every other skip: when `status == "error"`, the joined `errors` list (the
 `fcf_selection_reason` is then often the generic `both_invalid_null`);
-otherwise `fcf_selection_reason`. Quote the other one in the narrative.
+else `fcf_selection_reason`. Quote the other one in the narrative.
 
 ```json
 "reverse_dcf": {
@@ -568,19 +643,14 @@ narrative (e.g., "Reverse DCF skipped: TTM FCF data quality too poor
 (both methods opposite-sign to net income)") so the synthesis agent
 understands the valuation table is incomplete by design, not by bug.
 
-**Also read `cumulative_check_ran` in `fcf_inputs.json` (and in
-`adr_correction.json` when present).** It is `false` when the year-to-date
-cumulative-row guard could not judge the window. Two distinct causes, and
-they mean different things: either a row carries no usable
-`depreciation_and_amortization` (a sparse provider feed), OR the statements
-were FX-converted — the guard's probe ratio is not FX-invariant, so a
-converted window is reported un-checkable by design rather than judged on
-rates. Check for a `currency_conversion` cert to tell them apart, and do not
-report an FX-method limitation as missing provider data. A `false` there does NOT
-mean the data is bad; it means that axis is UNVERIFIED. When it is `false`
-and an FCF number was still emitted, say so explicitly in the valuation
-narrative (e.g. "the year-to-date contamination check could not run on this
-window") and treat the DCF lens as lower-confidence rather than clean.
+**Also read `cumulative_check_ran` in `fcf_inputs.json` (and in the
+`adr_valuation_correction` block of `00_validation.json` when present).** `false`
+means one thing: a row of the window carries no usable
+`depreciation_and_amortization`, so the year-to-date cumulative-row guard could
+not judge the window. That does NOT mean the data is bad; it means that axis is
+UNVERIFIED. When it is `false` and an FCF number was still emitted, say so
+explicitly in the valuation narrative (e.g. "the year-to-date contamination
+check could not run on this window") and treat the DCF lens as lower-confidence rather than clean.
 Never report a `false` as if the check had passed. The equivalent state for
 `historical_multiples.json` arrives as a warning naming the unchecked
 windows.
@@ -600,15 +670,16 @@ covered by the Null FCF guard above: do not invoke `scripts.reverse_dcf`, and
 use the joined `errors` list as the stub's `reason`.
 Do NOT trigger this skip on `status == "partial"` — partial means a valid `fcf_per_share`
 was produced despite non-fatal warnings, and reverse_dcf is a stateless math operation
-that should run.
+that should run, unless the quote is not in USD (above).
 
 If `06_analyst_estimates.json:quote_currency != "USD"` (or None/UNKNOWN), do NOT use
 analyst `price_targets` in scenario target math; emit affected price-target scenarios as
-`{"status": "skipped", "reason": "non-USD analyst quote_currency"}`.
+`{"status": "skipped", "probability": <its probability>, "target": null, "reason": "non-USD analyst quote_currency"}`.
 
 If `06_analyst_estimates.json:statement_currency != "USD"` (or None/UNKNOWN), do NOT use
 `forward_eps` or `revenue_estimate` in scenario math; emit affected EPS/revenue-derived
-scenarios as `{"status": "skipped", "reason": "non-USD analyst statement_currency"}`.
+scenarios as
+`{"status": "skipped", "probability": <its probability>, "target": null, "reason": "non-USD analyst statement_currency"}`.
 
 ## Scenario Pricing
 
@@ -635,10 +706,18 @@ months from the run date), so ER is a 12-month return comparable across tickers.
 
 - **Scenario targets via multiples**: Derive each target price from a specific
   multiple applied to a specific earnings/revenue assumption. Show the arithmetic:
-  `target = forward_eps * target_pe` or `target = (ev / shares) - net_debt_per_share`.
-  An EV target takes `net_debt_per_share` on the multiple's cash basis; one
+  `target = forward_eps * target_pe`,
+  `target = current_price * (target EV - net_debt) / market_cap`, or, for P/S
+  and P/B, `target = current_price * target cap / market_cap`. `market_cap` is
+  the cap your current multiples use: `current_market_cap` above; where the ADR
+  guard applies, `market_cap_used`, or price × ordinary shares / the deposit
+  ratio you sourced.
+  An EV target takes `net_debt` on the multiple's cash basis; one
   built on the stock's own historical EV multiple follows the EV rule in
   Self historical above, and is unavailable where that rule says so.
+  Today's multiple alone is no basis for a scenario multiple: the target would
+  restate today's price plus growth. Name the band, peer value or evidence
+  that supports it.
 
 ### Multiple trajectory — is the current premium earned or speculative?
 
@@ -693,16 +772,71 @@ convergence is the output.
 
 ### Fair Value Range
 
-Aggregate implied fair values from all applicable methods into a range:
-- `low`: conservative end (bear-case multiples, peer discount)
-- `mid`: the median of the kept methods' implied fair values, ONE per method
-  (exclude an unreliable method and say why; do not weight). Two methods: their
-  mean. One: its value, with `confidence: low`. Scenario targets are not methods.
-- `high`: optimistic end (historical highs, growth-premium justified)
+`mid` follows fixed rules, so that the same inputs give the same label. The
+guards above run first: a figure or an anchor they withhold has no value here.
 
-The range width itself is informative. A tight range ($145-$165) means methods
-agree and conviction is higher. A wide range ($110-$210) means the stock is
-genuinely hard to value — say so.
+**1. Methods that can set `mid`** — the first row that matches the company:
+
+| Company | Methods |
+|---|---|
+| Bank, insurer, REIT or utility | P/B, P/E |
+| TTM net income ≤ 0 | P/S, EV/Revenue |
+| Every other | P/E, forward P/E, EV/EBITDA (EV/EBIT when EV/EBITDA has no value) |
+
+PEG, FCF yield, EV/GP, dividend yield, a DCF, a sum of the parts, a rebuilt
+band and any value that rests on an assumed growth rate, margin or premium are
+cross-checks or scenarios; they never set `mid`.
+
+**2. Anchors of a method.**
+- Own history: the median of its band, when the band has at least 6
+  `data_points` over at least 600 `span_days`, `current` is not null, the median
+  differs from today's multiple (the P/E basis of Implied Fair Value) at two
+  decimals, and `current` is neither its `min` nor its `max`.
+- Peers: `medians.<method>` as the producer wrote it, with `n >= 3`,
+  `max_to_min_ratio <= 3`, and no contributor that `bq_analysis.json` names as a
+  supplier or customer of the company. A regrouped, trimmed, recomputed or cross-currency median never
+  sets `mid`; a scenario may use it, named as such.
+
+**3. Value of a method** (`method_value`): scale today's price to each anchor
+as in Implied Fair Value. Both anchors: the mean of their two implied values.
+One: that value. None: the method has no value. The result is a value today. Do
+not discount it and do not normalise a margin. Round only the values you write.
+
+**4. Exclusions.** Leave a method out for these reasons only:
+- its denominator is ≤ 0;
+- `bq_analysis.json` names a one-time or non-operating item that is inside its
+  denominator and larger than 10% of it (a gain below operating income is inside
+  EBIT and EBITDA when `ebit` includes it; a trailing item never touches forward P/E);
+- P/E only: TTM GAAP EPS is below 0.7 of the adjusted EPS of the same four
+  quarters in `bq_analysis.json`;
+- P/E, forward P/E, EV/EBITDA and EV/EBIT: `bq_analysis.json` says that current
+  earnings or margins are at or near a cyclical peak or trough (a cyclical
+  industry alone is not enough). Forward consensus carries the same margins.
+
+An excluded method has null `implied_fair_value` and null `method_value`.
+
+**5. `mid`.** Three or more methods: their median. Two: their mean. One: its
+value, with `confidence: low`. In these cases `mid_basis` is `"methods"`. None:
+`mid` is the probability-weighted target, `mid_basis` is `"scenarios"`, and
+`confidence` is `low`.
+
+`probability_weighted_target` is `sum(probability * target)` over the three
+scenarios, and `target_vs_price_pct` is
+`(probability_weighted_target / current_price - 1) * 100`. Write it and
+`margin_of_safety_pct` to one decimal. When any scenario target is null or
+skipped, `probability_weighted_target` and `target_vs_price_pct` are null, and
+so is `upside_downside_ratio`. Do not move its probability to the other
+scenarios. If no method has a value either, `mid`, `margin_of_safety_pct` and
+`valuation_stance` are null, `mid_basis` is `"unavailable"` and `confidence` is
+`low`.
+
+`low` and `high` describe the range and decide nothing: the lowest and the
+highest implied value among the anchors used, or the bear and the bull target
+when `mid_basis` is `"scenarios"`, and null when `mid` is null. A wide range
+($110-$210) means the stock is hard to value — say so.
+
+Write `mid_rule: 2`, the version of these rules: a later run compares it before
+it compares `mid`.
 
 ### Method Agreement
 
@@ -710,6 +844,9 @@ Assess whether methods converge or diverge:
 - `strong`: Most methods agree within 10% of the midpoint
 - `moderate`: Methods cluster but with 1-2 outliers explainable by method limitations
 - `weak`: Methods disagree significantly — explain which methods you trust more and why
+
+Compare the `method_value` of the methods that set `mid`. With one method or
+none, write `weak`.
 
 When methods diverge, the divergence itself is a finding. If P/E says cheap
 but FCF Yield says expensive, that signals an earnings quality issue (earnings
@@ -721,22 +858,23 @@ Margin of safety: `(mid_fair_value - current_price) / current_price * 100`
 Positive = stock below fair value. Negative = stock above fair value.
 
 **Reconcile `mid` with the scenarios** — ER comes from the probability-weighted
-target, the stance from `mid`. When they sit on opposite sides of the price or
+target, the stance from `mid`. When `mid_basis` is `"methods"` and they sit on opposite sides of the price or
 differ by more than 10% of `mid`, state the gap, its cause and which you trust
 in `divergence_note`. They must never disagree silently.
 
 Upside/downside ratio: `probability_weighted_upside / probability_weighted_downside`
 where upside = `sum(prob * max(0, target - price))` and
 downside = `sum(prob * max(0, price - target))` across scenarios.
-A ratio > 2.0 is attractive; < 1.0 means risk outweighs reward.
+A ratio > 2.0 is attractive; < 1.0 means risk outweighs reward. A downside of 0 makes
+it `null`.
 
 ## Valuation Stance
 
-Assign one of three levels, applying the rules in this order:
+The unrounded margin of safety alone decides:
 
-1. Price below the fair value range `low` → `undervalued`; above `high` → `overvalued`.
-2. Otherwise margin of safety > 15% → `undervalued`; < -15% → `overvalued`.
-3. Otherwise → `fairly_valued`.
+- above 15% → `undervalued`
+- below -15% → `overvalued`
+- otherwise → `fairly_valued`; null → `null`
 
 This is a simple classification. Nuance goes into the convergence analysis
 and scenario probabilities — the stance is just the label.
@@ -756,17 +894,39 @@ Write `valuation.json` with this structure:
 {
   "method_screen": {
     "profile": "profitable_growth",
-    "applicable": ["pe", "forward_pe", "ev_ebitda", "ps", "peg", "fcf_yield"],
-    "excluded": [{"method": "pb", "reason": "Asset-light software; book value not meaningful"}]
+    "applicable": ["pe", "forward_pe", "ev_ebitda", "peg", "fcf_yield"],
+    "excluded": [
+      {"method": "pb", "reason": "Asset-light software; book value not meaningful"},
+      {"method": "ps", "reason": "Profitable company; a revenue multiple ignores its margin"}
+    ]
   },
   "multiples": {
-    "<method>": {
+    "pe": {
       "current": 25.3,
       "basis": "TTM GAAP",
-      "historical": {"min": 18.2, "median": 23.5, "max": 42.1, "span_days": 730, "data_points": 8},
-      "peers": {"median": 22.0, "detail": {"MSFT": 28.1, "GOOGL": 20.5}, "basis": "TTM GAAP"},
-      "implied_fair_value": {"at_historical_median": 145.0, "at_peer_median": 135.5},
-      "source": "[Calc: current_price / ttm_eps]"
+      "historical": {"today": 25.1, "min": 18.2, "median": 23.5, "max": 42.1, "span_days": 640, "data_points": 8},
+      "peers": {"median": 22.0, "detail": {"MSFT": 28.1, "META": 22.0, "GOOGL": 20.5}, "basis": "TTM GAAP"},
+      "implied_fair_value": {"at_historical_median": 150.3, "at_peer_median": 139.6},
+      "method_value": 144.9,
+      "source": "[Calc: 160.5B / 6.394B = 25.1 against the band, 160.50 / 6.344 = 25.3 against the peers, from 02_financial_data, TTM net income and diluted EPS; 160.50 * 23.5 / 25.1; 160.50 * 22.0 / 25.3; mean of the two]"
+    },
+    "forward_pe": {
+      "current": 21.5,
+      "basis": "FWD (FY+1)",
+      "historical": null,
+      "peers": {"median": 21.0, "detail": {"MSFT": 24.3, "META": 21.0, "GOOGL": 18.9}, "basis": "FWD (FY+1)"},
+      "implied_fair_value": {"at_historical_median": null, "at_peer_median": 156.8},
+      "method_value": 156.8,
+      "source": "[Calc: 160.50 / 7.465 = 21.5, from peer_multiples, subject.forward_eps; 160.50 * 21.0 / 21.5]"
+    },
+    "ev_ebitda": {
+      "current": 17.0,
+      "basis": "TTM GAAP",
+      "historical": {"min": 14.1, "median": 16.2, "max": 21.8, "span_days": 640, "data_points": 8},
+      "peers": {"median": 17.4, "detail": {"MSFT": 20.2, "META": 17.4, "GOOGL": 15.6}, "basis": "TTM GAAP"},
+      "implied_fair_value": {"at_historical_median": 152.6, "at_peer_median": 164.5},
+      "method_value": 158.5,
+      "source": "[Calc: 168.5B / 9.912B = 17.0, from 02_financial_data, TTM EBITDA; 160.50 * (16.2 / 17.0 * 168.5B - 8.0B) / 160.5B; the same with 17.4; mean of the two]"
     }
   },
   "reverse_dcf": {
@@ -800,12 +960,16 @@ Write `valuation.json` with this structure:
     }
   },
   "convergence": {
-    "fair_value_range": {"low": 130, "mid": 155, "high": 180},
+    "fair_value_range": {"low": 139.6, "mid": 156.8, "high": 164.5},
+    "mid_basis": "methods",
+    "mid_rule": 2,
     "current_price": 160.50,
-    "margin_of_safety_pct": -3.5,
-    "upside_downside_ratio": 1.8,
-    "method_agreement": "moderate",
-    "divergence_note": "P/E and EV/EBITDA cluster around $155; FCF Yield implies $135 due to elevated CapEx cycle"
+    "margin_of_safety_pct": -2.3,
+    "probability_weighted_target": 166.0,
+    "target_vs_price_pct": 3.4,
+    "upside_downside_ratio": 1.48,
+    "method_agreement": "strong",
+    "divergence_note": "mid $156.8 is 2.3% below the price, the scenario target $166.0 is 3.4% above it: the scenarios count FY26 growth, the multiples do not. The three methods lie within 10%, so mid carries more weight"
   },
   "valuation_stance": "fairly_valued",
   "confidence": "medium"
@@ -832,7 +996,8 @@ figure you computed is `[Calc:]` with the formula shown. In addition:
 - Scenario probabilities must sum to 1.0
 - Scenario targets must be derived from explicit arithmetic, not intuition
 - Do not output ER (expected return) or CE (capital efficiency) — those belong
-  to the downstream evaluation agent
+  to the downstream evaluation agent, which may adjust the probabilities behind
+  `target_vs_price_pct` for events
 - Use `current_price` from `01_price_data.json`, not from memory or search
 - When a method is excluded, still list it in `method_screen.excluded` with reason
 - If `historical_multiples.json` or `peer_multiples.json` is missing or empty,

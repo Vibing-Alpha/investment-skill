@@ -1,22 +1,17 @@
 ---
 name: generative-ui
 description: |
-  Turn ALREADY-COMPUTED analysis into a visual, self-contained HTML dashboard you open in a
-  browser — either for ONE stock or for your WHOLE portfolio + watchlist on one page. A standalone
-  HTML file is the PORTABLE form of generative UI — it works in any harness that can run a script
-  and open a file; it is also the only option in Claude Code, which (unlike claude.ai) has no inline
-  widget renderer / show_widget. The capability's core (scripts/viz.py + prompts/generative-ui.md)
-  is portable; this SKILL is its Claude Code adapter. Use this when the user wants to SEE the
-  analysis, not read markdown.
-  Trigger phrases: "可视化", "生成式 ui", "做个仪表盘", "dashboard", "visualize TICKER",
-  "看板", "图表化", "把分析做成网页", "visual report", "生成 html", "render the analysis",
-  "整个持仓", "组合仪表盘", "portfolio dashboard", "把持仓做成看板", "visualize my portfolio",
+  Turn ALREADY-COMPUTED analysis into a self-contained HTML dashboard you open in
+  a browser — for ONE stock, or for your WHOLE portfolio + watchlist on one page.
+  Use this when the user wants to SEE the analysis, not read markdown.
+  Trigger phrases: "可视化", "生成式 ui", "做个仪表盘", "dashboard",
+  "visualize TICKER", "看板", "图表化", "把分析做成网页", "visual report",
+  "生成 html", "render the analysis", "整个持仓", "组合仪表盘",
+  "portfolio dashboard", "visualize my portfolio", "把持仓做成看板",
   "全部持仓可视化", "watchlist dashboard".
-  Composes ONLY from existing artifacts (bq_analysis.json + investment_thesis/valuation/
-  technical/events) via a deterministic view-model — it does NOT re-analyze, fetch, or decide.
-  Its source data is verified faithful, and a gate rejects any data literal hardcoded in the
-  static markup; the dashboard is built to render numbers from that verified view-model.
-  Requires a prior /score-business run (per ticker); portfolio mode reads portfolio-state.yaml.
+  Renders existing artifacts only — it does NOT re-analyze, fetch, or decide.
+  Requires a prior /score-business run (per ticker); portfolio mode reads
+  portfolio-state.yaml.
   NOT for running the analysis itself (use score-business / investment-thesis).
   NOT for the markdown write-up (use write-report).
   NOT for portfolio-level decisions or orders (use portfolio).
@@ -62,11 +57,10 @@ done
 case "${STOCK_V7_HOME:-}" in /*) [ -z "$ROOT" ] && ROOT="$STOCK_V7_HOME";; esac   # env override seam — ABSOLUTE only (relative/~ is ignored, mirroring resolve_root's fail-closed; nothing can set it persistently in Cowork)
 if [ -z "$ROOT" ]; then
   # Cowork (ephemeral cwd): glob the clone under USER mounts only (exclude outputs/uploads + dot-folders),
-  # verify the composite repo marker (a stray dir merely NAMED stock-v7 must not count — round-11),
+  # verify the composite repo marker (a stray dir merely NAMED stock-v7 must not count),
   # then realpath-dedup (symlinked mounts → same real dir must NOT count as multiple roots).
   # TWO layouts, because a mount is whatever HOST FOLDER the user picked: the repo may be the mount
-  # ITSELF (they picked the clone: /sessions/<id>/mnt/stock-v7 — field report 2026-09-07, which the
-  # one-depth glob missed and cost every skill its root) or a child of it (they picked the parent:
+  # ITSELF (they picked the clone: /sessions/<id>/mnt/stock-v7) or a child of it (they picked the parent:
   # /sessions/<id>/mnt/<sel>/stock-v7). At mount depth the NAME is not required — it is the user's
   # folder name, not ours (a clone of the published `investment-skill` repo is not called stock-v7);
   # the composite marker is the identity check, and it is what makes dropping the name safe.
@@ -90,7 +84,7 @@ fi
 cd "$ROOT" 2>/dev/null || { echo "stock-v7: run the setup skill first" >&2; exit 1; }
 printf 'STOCK_V7_ROOT=%s\n' "$PWD"   # Step 0 EMITS the resolved abs root (post-cd $PWD) for the agent to capture
 PYBIN="$PWD/.venv/bin/python"; [ -x "$PYBIN" ] || PYBIN="$PWD/.venv/Scripts/python.exe"; [ -x "$PYBIN" ] || PYBIN=python3
-"$PYBIN" -m scripts.version_skew --expected-min "__BAKED_AT_SYNC__" || true   # skew WARNING only (installed plugin vs clone) — never gates; placeholder baked to the release VERSION by the publish-time sync. Run this line VERBATIM — never substitute a version for the placeholder: unsubstituted it exits 0 silently, a guessed one prints a real-looking skew WARNING built from nothing, and the clone's OWN VERSION is the worst of the three — it compares equal by construction, so it exits 0 with no output and reads exactly like a clean check (feedback 2026-09-01)
+"$PYBIN" -m scripts.version_skew --expected-min "__BAKED_AT_SYNC__" || true   # skew WARNING only (installed plugin vs clone) — never gates; placeholder baked to the release VERSION by the publish-time sync. Run this line VERBATIM — never substitute a version for the placeholder: unsubstituted it exits 0 silently, a guessed one prints a real-looking skew WARNING built from nothing, and the clone's OWN VERSION is the worst of the three — it compares equal by construction, so it exits 0 with no output and reads exactly like a clean check
 ```
 
 ## Step 0: Is this a fund?
@@ -130,9 +124,8 @@ one that does not apply.
 
 In portfolio mode a fund is a **position-only row**, not a skip. The rationale
 above stands for the single-ticker dashboard — a fund has no business quality to
-panel — but it did not cover the equity ARITHMETIC, and skipping cost the
-2026-09-01 board 38.5% of its equity and pushed one holding's weight from a true
-24.49% to a displayed 39.89%. So the fund carries `analyzed: false` (which the
+panel — but skipping it would drop its equity from the total and inflate every
+other weight. So the fund carries `analyzed: false` (which the
 prompt already renders as "not analyzed" across the analysis columns) plus its
 price, `price_as_of`, market value and weight, priced from
 `data/etf_profile.json`. It does NOT get an analysis panel.
@@ -221,8 +214,8 @@ OUT="<captured-OUT-path>"   # agent-substituted absolute literal from Step 1
 ```
 
 Dispatch a subagent with `<captured-abs-ROOT>/prompts/generative-ui.md` as its instructions and
-the **concrete resolved, absolute** view-model path as its sole input. **CRITICAL — a subagent does
-NOT inherit this shell's `$VM`/`$OUT` or its cwd** (`.claude/rules/skill-architecture.md` #8): when
+the **concrete resolved, absolute** view-model path as its sole input. **A subagent does
+not inherit this shell's `$VM`/`$OUT` or its cwd** (`.claude/rules/skill-architecture.md` #8): when
 you compose the dispatch prompt, SUBSTITUTE the captured absolute literals — e.g. read
 `<captured-VM-path>` and WRITE `<captured-OUT-path>` — never a literal `$VM`/`$OUT` string or a
 relative `reports/...` path. Writing `.html` is allowed for subagents (only the `.md`-write tool is

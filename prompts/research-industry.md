@@ -44,10 +44,18 @@ landscape, ticker-status verification).
 1. **Preflight — run FIRST.** Before producing any research content,
    execute ONE real WebSearch tool call (e.g.
    `"<industry> market size {CURRENT_YEAR}"`). If the WebSearch tool is
-   unavailable on this host or the call errors: STOP and report exactly
+   unavailable on this host or the call errors for any reason but a spent
+   search budget: STOP and report exactly
    `cannot complete: host lacks WebSearch`. Never fall back to model
    memory, and never emit a `[WebSearch: ...]` tag without a real search
    result behind it.
+   When a call is refused because the search budget is spent, and a query that
+   can change the candidate list has not run yet: STOP and report
+   `cannot complete: WebSearch budget used up`, then the host's refusal text.
+   Otherwise finish, and name all open questions in ONE `risks` entry (the list
+   holds 2-5, each at most 200 characters; in a full list, it replaces the
+   least important risk that no rule below requires):
+   `Not searched: <questions> [Calc: open questions = <n>]`.
 2. **Bound tag form.** Every WebSearch-sourced claim must bind
    outlet + url + access-date:
    `[WebSearch: <outlet>, <url>, accessed <YYYY-MM-DD>]` — the url is the

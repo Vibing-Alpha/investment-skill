@@ -1474,8 +1474,7 @@ def _main():
     )
     args = parser.parse_args()
 
-    # Probe 3C: the portfolio SKILL substitutes {ALL_TICKERS} UNQUOTED into
-    # --tickers — a glob-expanded `*` (AGENTS.md, CHANGELOG.md, …) or a
+    # Probe 3C: --tickers can come unquoted from a shell — a glob-expanded `*` (AGENTS.md, CHANGELOG.md, …) or a
     # word-split "BRK B" would silently fetch the wrong symbol set and the
     # real ticker would simply lack a price downstream. Validate every arg
     # against the canonical symbology and fail LOUDLY pre-fetch.

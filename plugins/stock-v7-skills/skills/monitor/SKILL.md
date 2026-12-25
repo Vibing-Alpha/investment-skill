@@ -52,11 +52,10 @@ done
 case "${STOCK_V7_HOME:-}" in /*) [ -z "$ROOT" ] && ROOT="$STOCK_V7_HOME";; esac   # env override seam — ABSOLUTE only (relative/~ is ignored, mirroring resolve_root's fail-closed; nothing can set it persistently in Cowork)
 if [ -z "$ROOT" ]; then
   # Cowork (ephemeral cwd): glob the clone under USER mounts only (exclude outputs/uploads + dot-folders),
-  # verify the composite repo marker (a stray dir merely NAMED stock-v7 must not count — round-11),
+  # verify the composite repo marker (a stray dir merely NAMED stock-v7 must not count),
   # then realpath-dedup (symlinked mounts → same real dir must NOT count as multiple roots).
   # TWO layouts, because a mount is whatever HOST FOLDER the user picked: the repo may be the mount
-  # ITSELF (they picked the clone: /sessions/<id>/mnt/stock-v7 — field report 2026-09-07, which the
-  # one-depth glob missed and cost every skill its root) or a child of it (they picked the parent:
+  # ITSELF (they picked the clone: /sessions/<id>/mnt/stock-v7) or a child of it (they picked the parent:
   # /sessions/<id>/mnt/<sel>/stock-v7). At mount depth the NAME is not required — it is the user's
   # folder name, not ours (a clone of the published `investment-skill` repo is not called stock-v7);
   # the composite marker is the identity check, and it is what makes dropping the name safe.
@@ -80,7 +79,7 @@ fi
 cd "$ROOT" 2>/dev/null || { echo "stock-v7: run the setup skill first" >&2; exit 1; }
 printf 'STOCK_V7_ROOT=%s\n' "$PWD"   # Step 0 EMITS the resolved abs root (post-cd $PWD) for the agent to capture
 PYBIN="$PWD/.venv/bin/python"; [ -x "$PYBIN" ] || PYBIN="$PWD/.venv/Scripts/python.exe"; [ -x "$PYBIN" ] || PYBIN=python3
-"$PYBIN" -m scripts.version_skew --expected-min "1.26.0" || true   # skew WARNING only (installed plugin vs clone) — never gates; placeholder baked to the release VERSION by the publish-time sync. Run this line VERBATIM — never substitute a version for the placeholder: unsubstituted it exits 0 silently, a guessed one prints a real-looking skew WARNING built from nothing, and the clone's OWN VERSION is the worst of the three — it compares equal by construction, so it exits 0 with no output and reads exactly like a clean check (feedback 2026-09-01)
+"$PYBIN" -m scripts.version_skew --expected-min "1.27.0" || true   # skew WARNING only (installed plugin vs clone) — never gates; placeholder baked to the release VERSION by the publish-time sync. Run this line VERBATIM — never substitute a version for the placeholder: unsubstituted it exits 0 silently, a guessed one prints a real-looking skew WARNING built from nothing, and the clone's OWN VERSION is the worst of the three — it compares equal by construction, so it exits 0 with no output and reads exactly like a clean check
 ```
 
 > **Single-writer note (concurrency probe):** same-day monitor runs
@@ -127,7 +126,7 @@ If any block in this step exits non-zero, **STOP** and surface the error. A fail
 written to a directory named for the calendar day, so a second run overwrites
 the first in place — and the SKILL says sequential reruns are fine. The morning
 run then no longer exists anywhere, which is exactly what a later run needs to
-answer "what changed since this morning" (feedback 2026-08-29 monitor ③). This
+answer "what changed since this morning". This
 COPIES, never moves: the rerun's own new/seen baseline is today's existing
 `action_plan.json`, read under its canonical name.
 
@@ -236,7 +235,7 @@ REPORT_DIR="reports/monitor/$("$PYBIN" -c "from scripts.delta.calendar import to
 
 Dispatch a subagent with `<captured-abs-ROOT>/prompts/monitor-route.md` as its
 instructions and the **concrete resolved, absolute** probe path as its sole input.
-**CRITICAL — a subagent does NOT inherit this shell's `$REPORT_DIR` or its cwd**
+**A subagent does not inherit this shell's `$REPORT_DIR` or its cwd**
 (`.claude/rules/skill-architecture.md` #8): when you compose the dispatch prompt,
 SUBSTITUTE the literal absolute paths — e.g.
 `<captured-abs-ROOT>/reports/monitor/20260601/monitor_probe.json` as the input and
@@ -313,7 +312,11 @@ ticker. An ETF routed to `/score-business` by mistake is stopped by that
 skill's own forwarding detector, so nothing is scored wrongly — the item is
 simply wasted.
 
-Invoke one, let it complete (it owns its own cascades), then the next. Do NOT trigger
+Invoke one, let it complete (it owns its own cascades), then the next. If one stops on
+`cannot complete: WebSearch budget used up`, stop the sequence there, `/portfolio`
+included, tell the user how the host says to get more searches (often a new
+message), and list the items still to run. Put the item that stopped first: after
+its new BQ, the old thesis looks fresh to `/portfolio`. Do NOT trigger
 anything the user did not select. `/monitor` itself decides nothing about the trades —
 the target skill does.
 

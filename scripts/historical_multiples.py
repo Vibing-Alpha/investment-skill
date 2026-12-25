@@ -35,6 +35,7 @@ from scripts.schemas.quarter_window import (
     cumulative_detection_ran,
     cumulative_flagged_periods,
     iter_aligned_quarter_windows,
+    row_matches_period,
 )
 from scripts.sources.fx_rates import SUPPORTED_FX_CURRENCIES
 # `scripts.fx_apply` is imported lazily at the call site (inside
@@ -206,6 +207,16 @@ def _median(values: List[float]) -> float:
     if n % 2 == 1:
         return s[n // 2]
     return (s[n // 2 - 1] + s[n // 2]) / 2
+
+
+def _span_days(report_periods: List[str]) -> Optional[int]:
+    """Days from the first to the last report period; None on a bad date."""
+    try:
+        first, last = (datetime.strptime(report_periods[i], "%Y-%m-%d")
+                       for i in (0, -1))
+    except ValueError:
+        return None
+    return (last - first).days
 
 
 # A share count that steps by this factor between ADJACENT quarters is a
@@ -414,10 +425,22 @@ class _WindowResult:
     weighted_shares: bool
     ev_ci_included: Optional[bool]  # None = no EV multiple emitted
     investments_drift: Optional[str]  # type of a drifted current_investments
+    debt_disputed: bool               # EV withheld: contradictory debt fields
+
+
+# Debt in dispute (statement_integrity.debt_contradictions) above this share
+# of market cap withholds the EV multiples. ATI 6.3-6.6%, PSIX 5.5%, MRAAY
+# 2.6% are above; every other stored case is at or under 1.2%.
+_DISPUTED_DEBT_SHARE_OF_CAP = 0.02
+
+
+def _disputed_debt_text(amount: float) -> str:
+    return (f"{amount:,.0f} USD" if math.isfinite(amount)
+            else "an amount with no FX rate for its period")
 
 
 def _process_window(w, *, weekly, cumulative_rows, _fx_converted,
-                    _basis_break) -> _WindowResult:
+                    _basis_break, debt_disputes) -> _WindowResult:
     """Price one aligned 4-quarter window — the per-window body of
     compute_historical_multiples, moved verbatim except that each
     accumulator write became a local flag and each `continue` a return."""
@@ -429,6 +452,7 @@ def _process_window(w, *, weekly, cumulative_rows, _fx_converted,
     weighted_shares = False
     ev_ci_included = None
     investments_drift = None
+    debt_disputed = False
 
     def _result(skip=None, entry=None) -> _WindowResult:
         return _WindowResult(
@@ -441,6 +465,7 @@ def _process_window(w, *, weekly, cumulative_rows, _fx_converted,
             weighted_shares=weighted_shares,
             ev_ci_included=ev_ci_included,
             investments_drift=investments_drift,
+            debt_disputed=debt_disputed,
         )
 
     anchor_q = w[3]
@@ -557,8 +582,8 @@ def _process_window(w, *, weekly, cumulative_rows, _fx_converted,
             "detail": _attested,
         })
     # Every probe flag a window-local check would raise is in
-    # cumulative_rows (same _probe_flags; attested and FX-converted
-    # windows never reach here as flags), so membership is the test.
+    # cumulative_rows (same _probe_flags; an attested window returned
+    # above), so membership is the test.
     cumulative_cf = any(q.report_period in cumulative_rows for q in w)
     # An actionable finding supersedes the "could not fully examine"
     # note: reporting both for one window contradicts itself (the guard
@@ -689,7 +714,10 @@ def _process_window(w, *, weekly, cumulative_rows, _fx_converted,
     # Post-impl ISS-035 (fresh-loop3): only compute EV when debt + cash
     # are both available. Missing → ev=None, all ev-derived ratios
     # emitted as absent.
-    if missing_debt or missing_cash or investments_drift is not None:
+    debt_disputed = (debt_disputes.get(period_key, 0)
+                     > _DISPUTED_DEBT_SHARE_OF_CAP * market_cap)
+    if (missing_debt or missing_cash or investments_drift is not None
+            or debt_disputed):
         enterprise_value = None
     else:
         enterprise_value = market_cap + total_debt - cash
@@ -858,6 +886,13 @@ def _process_window(w, *, weekly, cumulative_rows, _fx_converted,
         for _mname in ("ev_ebitda", "ev_ebit", "ev_revenue"):
             _causes[_mname] = "; ".join(
                 c for c in (_causes.get(_mname), _drift_cause) if c)
+    if debt_disputed:
+        for _mname in ("ev_ebitda", "ev_ebit", "ev_revenue"):
+            _causes[_mname] = "; ".join(c for c in (
+                _causes.get(_mname),
+                f"the debt fields at {period_key} contradict each other by "
+                f"{_disputed_debt_text(debt_disputes[period_key])}, so EV is "
+                f"unknown") if c)
     absent = _causes
 
     # fresh-loop2 ISS-017: gate empty-multiples entry. Pre-fix a
@@ -872,12 +907,19 @@ def _process_window(w, *, weekly, cumulative_rows, _fx_converted,
             "anchor_report_period": period_key,
             "failure_kind": "no_computable_multiples",
             "detail": (
-                "all denominators missing or <=0; window contributes "
-                "no multiple. price + shares valid but net_income, "
-                "revenue, equity, ebit, ebitda all unusable."
+                ("no usable P/E, P/S or P/B denominator; window contributes "
+                 "no multiple."
+                 if debt_disputed else
+                 "all denominators missing or <=0; window contributes "
+                 "no multiple. price + shares valid but net_income, "
+                 "revenue, equity, ebit, ebitda all unusable.")
                 + (f" balance.current_investments is not a finite number "
                    f"({investments_drift}), so EV is unknown."
                    if investments_drift is not None else "")
+                + (f" The debt fields contradict each other by "
+                   f"{_disputed_debt_text(debt_disputes[period_key])}, so EV "
+                   f"is unknown."
+                   if debt_disputed else "")
             ),
         })
 
@@ -915,6 +957,8 @@ def _assemble_warnings(
         negative_equity_windows,
         fragile_denominator_notes,
         investments_drift_windows,
+        disputed_debt_windows,
+        nonoperating_pe_windows,
         ev_windows_with_investments,
         ev_windows_without_investments,
         quarterly_data,
@@ -943,10 +987,8 @@ def _assemble_warnings(
             f"Cumulative-cash-flow detection did NOT run for "
             f"{len(cumulative_unchecked_windows)} window(s) "
             f"({', '.join(str(p) for p in cumulative_unchecked_windows[:8])}"
-            f"{'…' if len(cumulative_unchecked_windows) > 8 else ''}): either a "
-            f"row carries no usable depreciation_and_amortization probe, or the "
-            f"window was FX-converted (the probe ratio is not FX-invariant, so a "
-            f"converted window cannot be judged — see currency_conversion). "
+            f"{'…' if len(cumulative_unchecked_windows) > 8 else ''}): a "
+            f"row carries no usable depreciation_and_amortization probe. "
             f"EV/EBITDA there is UNVERIFIED on the year-to-date axis, not "
             f"verified clean."
         )
@@ -988,6 +1030,27 @@ def _assemble_warnings(
             f"balance.current_investments is present but not a finite number "
             f"(type drift), so EV is unknown there. The other multiples in "
             f"those windows do not use it and are computed as usual."
+        )
+        if status == "ok":
+            status = "ok_with_warnings"
+    if disputed_debt_windows:
+        out_warnings.append(
+            f"EV multiples withheld for {len(disputed_debt_windows)} window(s) "
+            f"({', '.join(disputed_debt_windows)}): the balance row's debt "
+            f"fields contradict each other by more than "
+            f"{_DISPUTED_DEBT_SHARE_OF_CAP:.0%} of market cap (see data_quality."
+            f"debt_contradictions). Do not rebuild EV from "
+            f"those rows; take the debt from the filing or leave EV out."
+        )
+        if status == "ok":
+            status = "ok_with_warnings"
+    if nonoperating_pe_windows:
+        out_warnings.append(
+            f"P/E at {', '.join(nonoperating_pe_windows)} sums a quarter with "
+            f"a non-operating result large against operating income and "
+            f"revenue (see data_quality.nonoperating_dominated_quarters). "
+            f"Those P/E values, and a band median resting on them, include "
+            f"that item; whether it recurs is not known from the row."
         )
         if status == "ok":
             status = "ok_with_warnings"
@@ -1174,10 +1237,11 @@ def compute_historical_multiples(
     balance = financial_data.get("balance_sheets", [])
     # Set True only after a DL3c FX conversion actually mutates the rows.
     # The cumulative-row probe ratio is not FX-invariant (fx_apply uses a
-    # per-quarter historical rate), so a converted window must be reported
-    # un-checkable rather than judged. Bound HERE, before every branch that
-    # can reach the window loop.
+    # per-quarter historical rate), so on converted rows the probe must read
+    # the D&A as filed, not the USD column. Bound HERE, before every branch
+    # that can reach the window loop.
     _fx_converted = False
+    _fx_rates: dict = {}   # report_period -> USD per unit of filing currency
     # fresh-loop2 cycle 5 M2: shape-validate each statement family list
     # before indexing. The cycle-4 Mapping guard ensures top-level is a
     # dict, but `financial_data["income_statements"]` could itself be a
@@ -1214,8 +1278,8 @@ def compute_historical_multiples(
             "error": (
                 f"financials_currency_mixed: gross-profit identity violated "
                 f"(implied FX ~{_cc['implied_fx']} on {len(_cc['mixed_rows'])} "
-                f"rows) — FDS returned a USD/native field mix under a single "
-                f"'USD' label; multiples would be garbage."
+                f"rows) — the money fields of a row are not all in the currency "
+                f"of its label; multiples would be garbage."
             ),
             "fx_failure_reason": "financials_currency_mixed",
             "skipped_windows": [],
@@ -1223,6 +1287,21 @@ def compute_historical_multiples(
             **({"warnings": fx_warnings_to_propagate}
                if fx_warnings_to_propagate else {}),
         })
+
+    # Read before any FX conversion, which converts `total_debt` but not its
+    # parts, and revenue but not the non-operating line. Debt only on the
+    # rows the aligner accepts: an annual row can share the quarter's date.
+    from scripts.statement_integrity import (
+        debt_contradictions, nonoperating_dominated_quarters)
+    debt_disputes = {d["report_period"]: d["disputed_amount"]
+                     for d in debt_contradictions({
+                         **financial_data,
+                         "balance_sheets": [
+                             r for r in balance
+                             if row_matches_period(r, "quarterly")]})}
+    nonoperating_periods = {
+        q["report_period"]
+        for q in nonoperating_dominated_quarters(financial_data)[0]}
 
     historical = price_data.get("historical")
     weekly = (
@@ -1397,6 +1476,13 @@ def compute_historical_multiples(
         cert_block_to_add = build_cert_block(detected_currency, fx_window)
         # statement rows are now USD-tagged; downstream loop reads USD.
         _fx_converted = True
+        _fx_rates = {r["date"]: r["fx_rate_usd_per_local"]
+                     for r in fx_window or []}
+        # The market caps are USD. No rate means the size is unknown, so the
+        # dispute counts as material.
+        debt_disputes = {
+            rp: amount * _fx_rates[rp] if rp in _fx_rates else math.inf  # fx-conversion-ok: cert built above
+            for rp, amount in debt_disputes.items()}
 
     # DL4 §3.2 — replace independent sorts + bs_by_period lookup with the
     # iter helper. Yields (window, skip) pairs oldest-first over the
@@ -1484,14 +1570,13 @@ def compute_historical_multiples(
     # close against a pre-split count (P/S ~4x low, status partial, no split
     # warning). This verdict covers splits after the newest observable count;
     # the break detector covers steps between observable counts.
-    from scripts.corporate_actions import share_basis_verdict
+    from scripts.corporate_actions import share_count_verdict
     _counted = [w[3].report_period for w in valid_windows
                 if _positive_or_none(
                     w[3].balance_row.get("outstanding_shares")) is not None]
     _basis, _basis_detail = "ok", None
     if _counted:
-        _basis, _basis_detail = share_basis_verdict(
-            price_data.get("splits"), max(_counted))
+        _basis, _basis_detail = share_count_verdict(price_data, max(_counted))
         _uncounted = [w[3].report_period for w in valid_windows
                       if w[3].report_period > max(_counted)]
         if _basis != "ok" and _uncounted:
@@ -1555,6 +1640,8 @@ def compute_historical_multiples(
     ev_windows_with_investments = 0      # probe-2 round-15 F4
     ev_windows_without_investments = 0   # probe-2 round-15 F4
     investments_drift_windows: list = []   # "period=type", priced windows only
+    disputed_debt_windows: list = []
+    nonoperating_pe_windows: list = []
     # Pre-pass: which windows state their share count on a superseded basis.
     # Computed over the whole band before any window is priced, because the
     # answer is a property of the SERIES, not of one window.
@@ -1562,7 +1649,8 @@ def compute_historical_multiples(
     for w in valid_windows:
         r = _process_window(w, weekly=weekly, cumulative_rows=cumulative_rows,
                             _fx_converted=_fx_converted,
-                            _basis_break=_basis_break)
+                            _basis_break=_basis_break,
+                            debt_disputes=debt_disputes)
         if r.cumulative_unchecked:
             cumulative_unchecked_windows.append(r.period_key)
         if r.negative_equity:
@@ -1572,6 +1660,8 @@ def compute_historical_multiples(
         fragile_denominator_notes.extend(r.fragile_notes)
         if r.absent_causes is not None:
             absent_causes[r.period_key] = r.absent_causes
+        if r.debt_disputed:
+            disputed_debt_windows.append(r.period_key)
         if r.skip is not None:
             skipped_serialized.append(r.skip)
             continue
@@ -1580,6 +1670,9 @@ def compute_historical_multiples(
         if r.investments_drift is not None:
             investments_drift_windows.append(
                 f"{r.period_key}={r.investments_drift}")
+        if "pe" in r.entry["multiples"] and any(
+                q.report_period in nonoperating_periods for q in w):
+            nonoperating_pe_windows.append(r.period_key)
         if r.ev_ci_included is True:
             ev_windows_with_investments += 1
         elif r.ev_ci_included is False:
@@ -1603,7 +1696,6 @@ def compute_historical_multiples(
     multiple_names = ["pe", "ps", "pb", "ev_ebitda", "ev_ebit", "ev_revenue"]
     summary: dict = {}
 
-    # Compute actual span from oldest to newest quarterly_data; no hardcoded "2Y".
     # fresh-loop2-cycle2 C2B-HIGH-3: detect when the newest valid_window was
     # dropped during per-window processing (price unavailable / type drift /
     # bool field / missing filing_date). When dropped, quarterly_data[-1]
@@ -1619,21 +1711,15 @@ def compute_historical_multiples(
         latest_q is not None
         and latest_q.get("outstanding_shares_basis") == "weighted_average"
     )
-    if quarterly_data:
-        try:
-            first_d = datetime.strptime(quarterly_data[0]["report_period"], "%Y-%m-%d")
-            last_d = datetime.strptime(quarterly_data[-1]["report_period"], "%Y-%m-%d")
-            span_days = (last_d - first_d).days
-        except (KeyError, ValueError):
-            span_days = None
-    else:
-        span_days = None
-
     for name in multiple_names:
         values = [q["multiples"][name] for q in quarterly_data
                   if name in q["multiples"]]
         if not values:
             continue
+        # Per method: a quarter with a loss has no P/E, so the P/E band can be
+        # shorter than the P/S band.
+        span_days = _span_days([q["report_period"] for q in quarterly_data
+                                if name in q["multiples"]])
         # current is whatever the LATEST quarter has for this multiple; if the
         # latest quarter is missing it (e.g. negative denominator), current=null
         # rather than silently falling back to an earlier quarter's value.
@@ -1762,6 +1848,18 @@ def compute_historical_multiples(
         "ev_ebitda": "enterprise_value_to_ebitda_ratio",
         "ev_revenue": "enterprise_value_to_revenue_ratio",
     }
+    # After the fetch layer corrects the cap, only the figures it lists moved
+    # with it. A snapshot in another currency is not re-priced and has no
+    # record of its own: the price file's then says that none moved.
+    _recon = ms.get("market_cap_reconciliation")
+    _price_snapshot = price_data.get("snapshot")
+    _price_recon = (_price_snapshot.get("market_cap_reconciliation")
+                    if isinstance(_price_snapshot, Mapping) else None)
+    if (not isinstance(_recon, dict) and isinstance(_price_recon, Mapping)
+            and _price_recon.get("status") in (
+                "corrected", "filled", "filled_from_profile")):
+        _recon = {}
+    _rescaled = _recon.get("fields_rescaled") if isinstance(_recon, dict) else None
     for short, api_field in field_map.items():
         v = ms.get(api_field)
         # fresh-loop2 ISS-033 (correct site): bool reject. Python bool is an
@@ -1792,27 +1890,45 @@ def compute_historical_multiples(
                 f"{rounded} is non-positive or denominator-fragile"
             )
             continue
+        if isinstance(_recon, dict) and not (
+                isinstance(_rescaled, list) and api_field in _rescaled):
+            snapshot_ratio_exclusions.append(
+                f"current_from_api.{short} withheld: the fetch layer corrected "
+                f"the market cap and left this multiple at the old market cap"
+            )
+            continue
         current_from_api[short] = rounded
+    # The provider's EV rests on the newest row's debt, or on that of the
+    # period the snapshot names.
+    _ms_rp = ms.get("report_period")
+    if not (isinstance(_ms_rp, str) and _ms_rp.strip()):
+        _ms_rp = latest_aligned_report_period
+    _ms_dispute = debt_disputes.get(_ms_rp, 0)
+    _ms_cap = _positive_or_none(ms.get("market_cap"))
+    _ms_currency = str(ms.get("currency") or "USD").strip().upper()
+    if _fx_converted and _ms_cap is not None and _ms_currency != "USD":
+        # The disputes are USD now; a provider may state this cap in yen.
+        _ms_cap = (_ms_cap * _fx_rates[_ms_rp]  # fx-conversion-ok: compared below, never emitted
+                   if _ms_currency == detected_currency and _ms_rp in _fx_rates
+                   else None)
+    if latest_aligned_report_period in disputed_debt_windows or (
+            _ms_dispute and (
+                _ms_cap is None
+                or _ms_dispute > _DISPUTED_DEBT_SHARE_OF_CAP * _ms_cap)):
+        for short in ("ev_ebitda", "ev_revenue"):
+            if current_from_api.pop(short, None) is not None:
+                snapshot_ratio_exclusions.append(
+                    f"current_from_api.{short} withheld: the debt fields of "
+                    f"the newest balance row, or of the one the snapshot "
+                    f"names, contradict each other")
     # Point the weighted-average refusal at a live value only where one
     # exists. A snapshot whose cap the fetch layer corrected with a weighted
-    # count (market_cap_reconciliation.shares_basis) is not one, and which of
-    # its fields were re-priced is per field: name none, the prompt reads
-    # that block.
-    _snapshot_weighted = (
-        isinstance(ms, dict)
-        and isinstance(ms.get("market_cap_reconciliation"), dict)
-        and ms["market_cap_reconciliation"].get("shares_basis")
-        == "weighted_average")
-    _recon = (ms.get("market_cap_reconciliation")
-              if isinstance(ms, dict) else None)
-    _rescaled = (_recon.get("fields_rescaled")
-                 if isinstance(_recon, dict) else None)
+    # count (market_cap_reconciliation.shares_basis) is not one: name none,
+    # the prompt reads that block.
+    _snapshot_weighted = (isinstance(_recon, dict)
+                          and _recon.get("shares_basis") == "weighted_average")
     if latest_shares_weighted and not _snapshot_weighted:
         for short in current_from_api:
-            if isinstance(_recon, dict) and not (
-                    isinstance(_rescaled, list)
-                    and field_map[short] in _rescaled):
-                continue       # left at the stale cap: not a live value
             entry = summary.get(short) or {}
             if "weighted_average" in (entry.get("current_unavailable_reason") or ""):
                 entry["current_unavailable_reason"] += (
@@ -1843,6 +1959,8 @@ def compute_historical_multiples(
         negative_equity_windows=negative_equity_windows,
         fragile_denominator_notes=fragile_denominator_notes,
         investments_drift_windows=investments_drift_windows,
+        disputed_debt_windows=disputed_debt_windows,
+        nonoperating_pe_windows=nonoperating_pe_windows,
         ev_windows_with_investments=ev_windows_with_investments,
         ev_windows_without_investments=ev_windows_without_investments,
         quarterly_data=quarterly_data,

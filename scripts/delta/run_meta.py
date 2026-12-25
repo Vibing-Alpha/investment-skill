@@ -103,7 +103,8 @@ class RunMeta:
     preserved_legacy: dict = field(default_factory=dict)
 
     def add_warning(self, msg: str) -> None:
-        self.warnings.append(msg)
+        if msg not in self.warnings:        # a record step can run again
+            self.warnings.append(msg)
 
     def save(self, path: Path) -> None:
         # Atomic write via temp+rename (project convention, matches every

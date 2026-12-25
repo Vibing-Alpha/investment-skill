@@ -38,7 +38,8 @@ def copy_data_categories(
 
     def _copy_if_absent(src_file: Path) -> None:
         dst_file = dst_dir / src_file.name
-        if dst_file.exists():
+        # An emptied file is an absent one: some mounts refuse the delete.
+        if dst_file.exists() and dst_file.stat().st_size:
             print(
                 f"[copy_data_categories] SKIP {src_file.name}: destination "
                 f"already exists (same-session fresh fetch or prior copy) — "

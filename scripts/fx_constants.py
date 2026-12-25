@@ -55,18 +55,17 @@ FX_FAILURE_REASONS: Final[frozenset[str]] = frozenset({
 
 # Subset of FX_FAILURE_REASONS that are NOT genuine FX-conversion failures.
 # `adr_ratio_correction_required` is a per-ADR / per-ordinary-share UNIT
-# mismatch: the statements' currency is fine (USD-native, or already repaired
-# to USD via the currency_consistency / gross-profit-identity path), but the
-# per-share output is fail-closed because the ADR ratio is unknown. The field
+# mismatch: the producer stops BEFORE any FX step because the ADR ratio is
+# unknown, so no conversion failed. It says nothing about the currency of the
+# statements (MRAAY rows are JPY): that is `currency` on the rows. The field
 # is plumbed through `fx_failure_reason` only because that is the producers'
-# single fail-close-reason channel — semantically it is currency-INDEPENDENT.
+# single fail-close-reason channel.
 # `dl3c_dispatch.dispatch_dl3c_mode` MUST NOT route these to
-# `post_dl3c_failed_fx` (whose contract is "underlying data did NOT convert to
-# USD — still local currency"); doing so makes `assemble._check_mixed_dl3c_
-# modes` abort with a misleading "FX conversion failed / add the currency to
-# SUPPORTED_FX_CURRENCIES" FATAL when score-business is re-assembled in a dir
-# that already holds an /investment-thesis run's gated artifacts for a
-# ratio-unknown ADR (e.g. MRAAY). See tests/test_dl3c_dispatch.py +
+# `post_dl3c_failed_fx` (whose contract is a GENUINE FX failure); doing so
+# makes `assemble._check_mixed_dl3c_modes` abort with a misleading "FX
+# conversion failed / add the currency to SUPPORTED_FX_CURRENCIES" FATAL when
+# score-business is re-assembled in a dir that already holds an
+# /investment-thesis run's gated artifacts for a ratio-unknown ADR (e.g. MRAAY). See tests/test_dl3c_dispatch.py +
 # tests/test_assemble_dl3c.py for the regression pins.
 NON_FX_FAILCLOSE_REASONS: Final[frozenset[str]] = frozenset({
     "adr_ratio_correction_required",

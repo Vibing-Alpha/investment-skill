@@ -742,8 +742,15 @@ def validate_eps_consistency(
     financials_data: Dict,
     price_data: Dict,
     profile: Optional[AdrProfile] = None,
+    split_record: Optional[Dict] = None,
 ) -> Dict:
     """Cross-validate EPS data consistency.
+
+    `split_record` is the price file's `splits`. A split dated after the oldest
+    quarter of the TTM window skips checks 1 and 2: per-share figures on two
+    share bases cannot be summed, and no share count proves they are on one
+    (CRWD 20261218: the rows after its 4:1 split carried no count, so the
+    count-based test saw nothing and both checks warned on every run).
 
     `metrics_data.earnings_per_share` is a TTM figure on every path:
     `/financial-metrics?period=ttm&limit=1` (FDS), `/key-metrics-ttm` (FMP
@@ -804,6 +811,20 @@ def validate_eps_consistency(
 
     income_statements = financials_data.get("income_statements", [])
     quarterly_stmts = _filter_quarterly_stmts(income_statements)
+
+    split_detail = None
+    if len(quarterly_stmts) >= 4:
+        from scripts.corporate_actions import (
+            SHARE_BASIS_UNVERIFIED, share_basis_verdict, splits_after)
+        oldest = quarterly_stmts[3].get("report_period")
+        verdict, _ = share_basis_verdict(split_record, oldest)
+        if verdict == SHARE_BASIS_UNVERIFIED:
+            split_detail = (
+                f"a split after the oldest of the four TTM quarters "
+                f"({splits_after(split_record, oldest)}; that quarter ended {oldest}): "
+                f"the four EPS, and the figure they are checked against, may be on "
+                f"different share bases; skipped until all four quarters end after "
+                f"the split")
 
     # ========================================
     # Check 1: snapshot EPS (TTM) vs statement-derived TTM EPS
@@ -872,7 +893,9 @@ def validate_eps_consistency(
     # blank-period annual row (kept by _filter_quarterly_stmts) anchoring the
     # window-alignment check below.
     _latest = quarterly_stmts[0] if quarterly_stmts else None
-    if not _snapshot_eps_comparable:
+    if split_detail:
+        result["checks"]["snapshot_eps_vs_statement_ttm"]["message"] = split_detail
+    elif not _snapshot_eps_comparable:
         # Status stays SKIPPED (the dict default) — only annotate the reason,
         # matching the other skip branches' style.
         result["checks"]["snapshot_eps_vs_statement_ttm"]["message"] = (
@@ -1037,7 +1060,9 @@ def validate_eps_consistency(
     # is unavailable (gapped window / <4 quarters) -> SKIP rather than warn.
     ttm_eps = _compute_ttm_eps(quarterly_stmts)
 
-    if _stmt_currency != "USD":
+    if split_detail:
+        result["checks"]["pe_eps_vs_price"]["message"] = split_detail
+    elif _stmt_currency != "USD":
         # Fail-close currency guard. Use existing "SKIPPED" status so the
         # overall-status consolidation downstream treats this as PARTIAL,
         # not WARNING (a non-USD statement is a producer state, not an
@@ -1189,7 +1214,7 @@ def _parse_args():
 
     # price-range
     pr = sub.add_parser("price-range", help="Check price within 52-week range.")
-    pr.add_argument("--price-json", required=True, help="Path to JSON file with price_data dict")
+    pr.add_argument("--price-json", required=True, help="Path to 01_price_data.json, or to a flat price_data dict")
     pr.add_argument("--output", default=None, help="Output file path (atomic write). Default: stdout")
 
     # financial-freshness
@@ -1209,7 +1234,7 @@ def _parse_args():
     ec.add_argument("--adr-profile", required=True, type=str, help="Path to data/adr_profile.json")
     ec.add_argument("--metrics-json", required=True, help="Path to JSON file with metrics_data dict")
     ec.add_argument("--financials-json", required=True, help="Path to JSON file with financials_data dict")
-    ec.add_argument("--price-json", required=True, help="Path to JSON file with price_data dict")
+    ec.add_argument("--price-json", required=True, help="Path to 01_price_data.json, or to a flat price_data dict")
     ec.add_argument("--output", default=None, help="Output file path (atomic write). Default: stdout")
 
     # currency-contamination
@@ -1236,6 +1261,17 @@ def _parse_system_date(date_str):
         sys.exit(1)
 
 
+def _price_object(doc):
+    """The price fields of a --price-json document: the `snapshot` of the
+    01_price_data.json that fetch writes, or the document itself when flat."""
+    if "snapshot" not in doc:
+        return doc
+    if not isinstance(doc["snapshot"], dict):
+        print(f"{_PREFIX}: --price-json snapshot must be a JSON object", file=sys.stderr)
+        sys.exit(1)
+    return doc["snapshot"]
+
+
 def _main():
     """CLI main: dispatch to normalize/validation functions based on subcommand."""
     args = _parse_args()
@@ -1258,7 +1294,7 @@ def _main():
         if not isinstance(price, dict):
             print(f"{_PREFIX}: --price-json must contain a JSON object", file=sys.stderr)
             sys.exit(1)
-        status, message = validate_price_range(price)
+        status, message = validate_price_range(_price_object(price))
         result = {"status": status, "message": message}
 
     elif args.command == "financial-freshness":
@@ -1296,7 +1332,9 @@ def _main():
         if not isinstance(price, dict):
             print(f"{_PREFIX}: --price-json must contain a JSON object", file=sys.stderr)
             sys.exit(1)
-        result = validate_eps_consistency(metrics, financials, price, profile=profile)
+        result = validate_eps_consistency(metrics, financials, _price_object(price),
+                                          profile=profile,
+                                          split_record=price.get("splits"))
 
     elif args.command == "currency-contamination":
         statements = read_json(args.statements_json, "--statements-json", _PREFIX)

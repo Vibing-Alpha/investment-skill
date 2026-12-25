@@ -19,7 +19,7 @@ import yaml
 
 from scripts.assemble import DIMENSIONS, _load_strategy_weights, build_scores
 from scripts.delta.calendar import today_et
-from scripts.delta.materiality import validate_classifier_output
+from scripts.delta.materiality import WINDOW_FILES, load_classifier, load_window
 
 _COPIED = {"full": [], "partial": ["fundamental"],
            "no_op": ["fundamental", "forward", "industry"]}
@@ -30,19 +30,17 @@ def build(report_dir: str, tier: str, prior_dir: str, ticker: str) -> dict:
     if tier not in _COPIED:
         raise SystemExit(f"FATAL: unexpected tier {tier!r}")
     # First run: no classifier ran, so there is nothing to count (0 / []).
-    # A rerun whose classifier output is missing, malformed or unhealthy has
-    # an UNKNOWN count: null, never 0, which would read as "no news".
+    # A rerun whose classifier output is missing, malformed or unhealthy, or
+    # whose news window was not read whole, has an UNKNOWN count: null, never 0, which would read as "no news".
     count, headlines = (0, []) if not prior_dir else (None, None)
+    news_since = None
     try:
         if not prior_dir:
             raise ValueError("first run: no classifier ran")
-        path = os.path.join(report_dir, ".classifier_output.json")
-        with open(path, encoding="utf-8") as f:
-            out = validate_classifier_output(json.load(f))
-        if not out.input_healthy:
-            raise ValueError("classifier input unhealthy (stale fetch or no articles)")
+        out = load_classifier(os.path.join(report_dir, ".classifier_output.json"))
+        news_since = load_window(os.path.join(report_dir, WINDOW_FILES["bq"]))["since_date"]
         count, headlines = out.low_signal_count, out.low_signal_headlines
-    except (OSError, ValueError, TypeError) as e:
+    except ValueError as e:
         if tier == "no_op":
             raise SystemExit(f"FATAL: no_op needs a valid .classifier_output.json: {e}")
     docs = {}
@@ -53,7 +51,7 @@ def build(report_dir: str, tier: str, prior_dir: str, ticker: str) -> dict:
                 with open(p, encoding="utf-8") as f:
                     doc = json.load(f)
             except (OSError, ValueError) as e:
-                fix = ("re-run the Step 3 copy from the prior run" if d in _COPIED[tier]
+                fix = ("it was copied from the prior run: start the run again from Step 1" if d in _COPIED[tier]
                        else f"re-dispatch the {d} agent (Step 3)")
                 raise SystemExit(f"FATAL: scores/{d}.json is unreadable ({e}); {fix}")
             if isinstance(doc, dict):
@@ -72,6 +70,7 @@ def build(report_dir: str, tier: str, prior_dir: str, ticker: str) -> dict:
         # First run: no prior, so null, never the root path /synthesis.json.
         "prior_synthesis_path": (os.path.abspath(os.path.join(prior_dir, "synthesis.json"))
                                  if prior_dir else None),
+        "news_since_date": news_since,
         "low_signal_news_count": count,
         "low_signal_headlines": headlines,
         "dimensions_copied": _COPIED[tier],

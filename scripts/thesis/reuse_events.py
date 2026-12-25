@@ -1,15 +1,13 @@
 """Events reuse / rerun audit writer.
 
-Replaces two inline `python3 -c` blocks previously in investment-thesis
-SKILL.md Step 4 (~37 lines combined):
+Called by `events` in scripts/thesis/step.py:
 
 1. `reuse` path: load prior events.json, prune past catalysts, rewrite
    stale-date fields, stamp reuse_meta, write events.json + .events_reuse.json.
 2. `rerun` path: write .events_reuse.json with status=fresh and the
    gates_failed audit trail.
 
-This script handles BOTH paths via the --decision-kind flag, so SKILL.md
-collapses to a single branch in a case statement.
+Exit 3 = the prior events.json must not be reused: take the rerun path.
 
 Usage:
     python3 -m scripts.thesis.reuse_events \\
@@ -35,10 +33,12 @@ import sys
 from pathlib import Path
 from typing import Any
 
+REFUSED_PRIOR = 3       # not 2: argparse exits 2 on a wiring fault
+
 # Round-21 F2: ONE definition of the fresh-events structural floor —
 # the sections downstream consumers read (probe: catalyst_calendar;
 # thesis synthesis: signals/bias/density/macro_context/confidence).
-# Used by the SKILL's post-dispatch gate AND the fresh-destination
+# Used by `events-check` in scripts/thesis/step.py AND the fresh-destination
 # guard below (an aborted producer leftover must not earn the guard).
 EVENTS_STRUCTURAL_FLOOR = (
     "catalyst_calendar", "macro_context", "signals", "event_density",
@@ -49,6 +49,28 @@ EVENTS_STRUCTURAL_FLOOR = (
 def _split_csv(s: str) -> list[str]:
     """Split comma-separated list, dropping empties."""
     return [g for g in (s or "").split(",") if g]
+
+
+def own_events(path: Path) -> tuple[Any, bool]:
+    """This run's own events.json, and whether a reuse keeps it: complete,
+    current, checked by events-check, and not itself a reuse copy."""
+    from scripts.delta.run_meta import SYSTEM_VERSION
+    from scripts.schemas.source_tag import (
+        WEBSEARCH_BINDING_MARKER, WEBSEARCH_BINDING_VERSION)
+
+    try:
+        cur = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):   # ValueError: also a cut inside a character
+        return None, False
+    return cur, (
+        isinstance(cur, dict)
+        and isinstance(cur.get("meta"), dict)
+        and "reuse_meta" not in cur["meta"]
+        and all(k in cur for k in EVENTS_STRUCTURAL_FLOOR)
+        and cur["meta"].get("output_version") == SYSTEM_VERSION
+        # Only events-check writes the marker: without it the session
+        # ended before the agent's citations and time were checked.
+        and cur.get(WEBSEARCH_BINDING_MARKER) == WEBSEARCH_BINDING_VERSION)
 
 
 def write_reuse_path(
@@ -65,11 +87,12 @@ def write_reuse_path(
 
     Fresh-destination guard (third cold round — the events analog of
     copy_dimension_scores' probe-4B guard): a FRESH same-session
-    events.json (present, parseable, meta WITHOUT reuse_meta — the events
-    agent never stamps reuse_meta) is never overwritten with an older
-    prior copy. A second same-session thesis invocation that passes the
-    reuse gates would otherwise resolve yesterday's dir and silently
-    downgrade today's fresh events. The audit records status "fresh"
+    events.json (complete, current output_version, marked by the stamp of
+    events-check, meta WITHOUT reuse_meta — the events agent never stamps
+    reuse_meta) is never overwritten with an older prior copy. A second
+    same-session thesis invocation that passes the reuse gates would
+    otherwise resolve yesterday's dir and silently downgrade today's fresh
+    events. The audit records status "fresh"
     (truthful: the file on disk IS fresh) with an explanatory note.
     """
     from scripts.delta.calendar import today_et
@@ -79,10 +102,7 @@ def write_reuse_path(
 
     dst_path = report_dir / "events.json"
     if dst_path.exists():
-        try:
-            cur = json.loads(dst_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            cur = None  # unreadable dst → replace with the reuse copy
+        cur, kept = own_events(dst_path)
         # Round-21 F2: the guard must not protect an ABORTED producer
         # leftover — a stamped-but-partial fresh artifact (failed the
         # SKILL's structural floor, run aborted, file remained) would
@@ -104,17 +124,7 @@ def write_reuse_path(
                 f"recording it as fresh.",
                 file=sys.stderr,
             )
-        from scripts.delta.run_meta import SYSTEM_VERSION as _SYSV
-        _cur_version_ok = (
-            isinstance(cur, dict)
-            and isinstance(cur.get("meta"), dict)
-            and cur["meta"].get("output_version") == _SYSV
-        )
-        if (isinstance(cur, dict)
-                and isinstance(cur.get("meta"), dict)
-                and "reuse_meta" not in cur["meta"]
-                and not _floor_missing
-                and _cur_version_ok):
+        if kept:
             print(
                 "[reuse_events] SKIP: destination events.json is a fresh "
                 "same-session output (no reuse_meta) — not overwriting with "
@@ -166,7 +176,7 @@ def write_reuse_path(
                 f"to the RERUN branch (fresh events agent).",
                 file=sys.stderr,
             )
-            raise SystemExit(2)
+            raise SystemExit(REFUSED_PRIOR)
     prior["catalyst_calendar"] = prune_past(
         prior.get("catalyst_calendar", []), today_et(),
     )

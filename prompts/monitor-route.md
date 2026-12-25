@@ -68,14 +68,18 @@ comparing the prose against the probe's EXACT numbers (price, indicators) and ma
 due catalysts. Cite the matched fact in your reason. A fired `entry_attractive_if` means the
 thesis clause fired, not that an entry qualifies: /portfolio applies its own entry legs (for
 example, "held" = 2 completed sessions above the level) and may disagree. Say "thesis entry
-clause fired", never that the entry evidence is complete.
+clause fired", never that the entry evidence is complete. An `invalid_if` entry that starts
+with `Upside: ` is good news for a cautious thesis: when it fires, route to
+`/investment-thesis` as `watch`, never as critical. Older theses lack the prefix:
+judge their entries by meaning.
 - Two kinds of entry clause cannot be settled from this probe; never call them fired or not
-  fired. A clause that counts completed sessions above a level ("held 2 sessions") needs
-  run-day structure facts the probe does not carry. A clause prefixed with a market regime
-  needs today's regime, which the probe does not carry either. Evaluate whatever part of the
-  clause the probe's facts do cover; when that part is met, emit a `watch` item routed to
-  `/portfolio` with reason "thesis entry clause pending <session count / regime>: <the met
-  part>". Never infer a regime from the ticker's own trend.
+  fired. A clause that counts completed sessions above a level ("held 2 sessions"), or asks
+  for volume on the breakout session, needs run-day structure facts the probe does not carry:
+  `price` is live, the volume ratio is the last completed session's. A clause prefixed with a
+  market regime needs today's regime, which the probe does not carry either. Evaluate whatever
+  part of the clause the probe's facts do cover; when that part is met, emit a `watch` item
+  routed to `/portfolio` with reason "thesis entry clause pending <session count / breakout
+  volume / regime>: <the met part>". Never infer a regime from the ticker's own trend.
 - If a condition is **indicator-dependent but `indicators_available` is false**, do NOT treat
   it as "not fired" — emit a `watch` item routed to `/investment-thesis`, reason noting
   "indicators unavailable (<74 bars), deferred", referencing the affected condition's evidence_id.
@@ -111,9 +115,9 @@ Routing (`route` is a BARE enum):
 
 | Situation | route |
 |---|---|
-| A holding's `invalid_if` fired / major setup change | `/investment-thesis` (critical) |
+| A holding's `invalid_if` entry without `Upside: ` fired, alone or beside an `Upside: ` one / major setup change | `/investment-thesis` (critical) |
 | A holding needs a position decision; or a watchlist `entry_attractive_if` fired with an actionable setup | `/portfolio` (critical/watch) |
-| `staleness.state == "stale_bq"` (the BQ needs a full refresh — either aged out, or its last run lost important data) or fundamental deterioration | `/score-business` (watch) |
+| `staleness.state == "stale_bq"` (the BQ needs a full refresh — aged out, no full run on file, or its last run lost important data) or fundamental deterioration | `/score-business` (watch) |
 | Watchlist has NO triggered/near candidate | one `ticker:null` item → `/screen-stocks` (info) |
 | An ETF (`instrument_type: "etf"`) whose thesis has aged out, or whose invalidation conditions warrant re-examining | `/etf-thesis` (watch/critical) |
 | A ticker carrying `identity_unavailable` evidence | `/portfolio` (info) — state the fact, route NOTHING to a stock path |
@@ -165,7 +169,7 @@ Routing (`route` is a BARE enum):
   words the vocabulary rule above refuses. Never describe the split as a loss or an
   invalidation.
 
-- **`stale_bq` does not tell you WHICH of its two causes fired.** The probe
+- **`stale_bq` does not tell you WHICH of its causes fired.** The probe
   carries day counts and the state, not the degradation detail, so a BQ that ran
   yesterday on a gutted fetch renders as `BQ 1d / thesis 0d (stale_bq)`. Cite the
   state and the day counts as they are; do NOT assert "the analysis is N days

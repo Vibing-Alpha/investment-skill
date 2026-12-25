@@ -71,7 +71,9 @@ the technical picture so downstream agents can use it for sizing, timing, and ri
     - `position` ∈ `above_upper|upper_half|middle|lower_half|below_lower|insufficient_data`
       (`middle` appears when `std==0`, i.e., all window values are identical;
       `insufficient_data` + null bands + `squeeze=null` = short history —
-      treat Bollinger as UNKNOWN, never as lower-half positioning)
+      treat Bollinger as UNKNOWN, never as lower-half positioning).
+      `squeeze=null` beside real bands = fewer than 40 closes, so there is no
+      prior period to compare with: the squeeze is unknown, not absent
     - `position_zone` grades `position` finer INSIDE the bands: a
       `lower_half` with pct_b < 0.1 is `near_lower`, an `upper_half` with
       pct_b > 0.9 is `near_upper`; every other value (including
@@ -166,14 +168,23 @@ market actually traded (downstream freezes them into invalidation prices and the
 max-downside floor): prior swing highs/lows (held 3+ bars each side), unfilled
 gap edges, breakout/breakdown levels, and the 52-week range from `snapshot`.
 Moving averages and ATR stops are recomputed daily: list them in
-`dynamic_levels`, never in the support/resistance lists.
+`dynamic_levels`, never in the support/resistance lists. Type a level that is the
+52-week low or high `week_52_low` / `week_52_high`, also when it is a swing point.
+Give the 52-week low a `daily_swing_low_date`: the latest session in
+`historical.daily` whose low is less than half a cent from that price and that has
+at least 3 sessions before it and 3 completed sessions after it there, not counting
+a session without a low. A second session at the same low does not cancel it.
+`null` when there is none, also when only a weekly bar shows the low.
+A gap is one level, the edge that fills it: the prior bar's high for a gap up, its
+low for a gap down.
 
 Do NOT fabricate round numbers. Every level needs a data source. A broken
 support above the price is resistance, and the reverse. Rate each as `strong`
 (tested 2+ times, or confluent), `moderate` (one clear source), or `weak`
 (approximate, short timeframe, or older than your daily bars). Calculate the
 distance to the nearest support and resistance as percentages, skipping a level
-within 0.5 × `atr_14` of the price.
+within 0.5 × `atr_14` of the price. When no level is left on one side, that distance
+is `null`. `distance_note` says so, and names each level skipped.
 
 ### 5. Volume
 
@@ -198,7 +209,8 @@ see the structure list above; none are root-level keys):
     fumes; with a provisional newest bar, apply the rule below)
   - `distribution`: 5d price down + 5d volume expanding (institutional selling)
   - `low_conviction_decline`: 5d price down + 5d volume contracting (orderly pullback)
-  - `neutral`: price + volume both within baseline bands (no clear read)
+  - `neutral`: the 5d price move is under half of the average daily move of the
+    last 20 sessions, or volume is within its baseline band (no clear read)
   - `insufficient_data`: not enough paired bars for a reliable read (fewer
     than 25 valid paired bars, mismatched input lengths, or an unusable
     prior-volume baseline) — do not infer a direction
@@ -289,14 +301,16 @@ Write `technical.json`:
   "structure": {
     "support_levels": [
       {"price": 161.80, "type": "swing_low", "strength": "strong"},
-      {"price": 155.00, "type": "gap_edge", "strength": "moderate"}],
+      {"price": 155.00, "type": "gap_edge", "strength": "moderate"},
+      {"price": 121.40, "type": "week_52_low", "strength": "weak", "daily_swing_low_date": null}],
     "resistance_levels": [
       {"price": 178.50, "type": "week_52_high", "strength": "strong"}],
     "dynamic_levels": [
       {"price": 162.50, "type": "ma50"}, {"price": 160.85, "type": "atr_stop_1x"}],
     "distance_to_support_pct": -1.5,
     "distance_to_resistance_pct": 8.6,
-    "source": "[API: 01_price_data, historical.daily] [Calc: distance_to_support_pct = (nearest_support - close) / close]"
+    "distance_note": "No level skipped",
+    "source": "[API: 01_price_data, historical.daily] [API: 01_price_data, snapshot.week_52_low/week_52_high] [Calc: distance_to_support_pct = (nearest_support - close) / close * 100]"
   },
   "volume": {
     "recent_vs_avg": 1.15, "volume_ratio_5d_20d": 1.18,

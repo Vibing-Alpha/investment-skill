@@ -1,6 +1,6 @@
 """PR.SEAL_WRITER — bind the manifest and the artifact bytes behind each row.
 
-Written at portfolio Step 5, after the decision is authored and before any
+Written in portfolio Step 5, just before the decision is authored, so before any
 order is validated. Deterministic: it copies hashes the manifest already
 carries and adds a timestamp. It makes no judgement and reads no artifact of
 its own — everything it seals was already verified when the manifest row was

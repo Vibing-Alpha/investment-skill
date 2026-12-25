@@ -18,7 +18,8 @@ make setup                                      # or: python3 -m scripts.distrib
 `make setup` guides you through:
 - `.env` — two required data-API keys: `FINANCIAL_DATASETS_API_KEY`
   (financialdatasets.ai) and `FMP_API_KEY` (financialmodelingprep.com);
-  `FINNHUB_API_KEY` (finnhub.io) optional.
+  `FINNHUB_API_KEY` (finnhub.io) optional, but without it most reruns
+  re-analyse a ticker instead of reusing the last run.
 - `strategy.yaml` — your investment preferences (from `strategy.example.yaml`).
 - `portfolio-state.yaml` — your holdings + watchlist (from the example).
 

@@ -122,7 +122,9 @@ fail on a missing optional artifact.
 **Usable artifact** = has required top-level keys AND non-empty evidence.
 A present-but-empty file (e.g., `valuation.json` written but with all
 sections error/null) is treated as unavailable and noted **once in Appendix
-E** — never block on it.
+E** — never block on it. In `events.json`, `net_macro_bias: unknown` and
+`recent_changes: null` mean not searched or not answered: say so, never "no
+change".
 
 ## Structure — **canonical, fixed across all reports**
 
@@ -184,10 +186,13 @@ Three required elements, in this order, separated by blank lines (no `###`):
    |---|---|---|
    | 现价 / 52w 区间 | $663.46 / $342.72–674.84 | 距高点 +1.7% 🥇 |
    | BQ 总分 (基/前/行) | 7.8 (7.65/7.35/8.5) | 行业维度最强 |
-   | 公允区间 (熊/基/牛) | $297 / $471 / $584 | 牛市仍低于现价 |
+   | 情景目标 (熊/基/牛) | $297 / $471 / $584 | 牛市仍低于现价 |
    | ER / MaxDD / CE | −34% / −55.2% / −34% | 概率加权 ~$438 |
    | EV/Rev (TTM) | 33.9x | 同业中位 9.57x 🥈 |
    ```
+   Where the stance, ER, CE, MoS, U/D, the weighted target or a scenario target
+   is null, write 不可计算 wherever it belongs and give the reason once; never
+   `null`, never a value of your own.
 4. **核心张力** — 2-3 sentences naming the report's organizing tension
    explicitly. Most common: strong BQ + "overvalued / don't chase". Don't
    paper over.
@@ -275,8 +280,8 @@ Required: ≥1 pie + ≥1 callout + ≥1 threat Markdown table when threats ≥3
 Then drop the topic.
 
 - **杀手图 + 倍数证据**: open with mermaid xychart-beta showing bull / base
-  / bear / current / 52w-high — reader sees in 2s whether any scenario
-  clears price:
+  / bear / current / 52w-high (leave out a scenario whose target is null) —
+  reader sees in 2s whether any scenario clears price:
   ```mermaid
   xychart-beta
       title "三情景 vs 当前价 ($663)"
@@ -293,9 +298,12 @@ Then drop the topic.
   | Fwd EV/Rev FY28 | 22.8x | 9.57x | +138% | 远期仍贵 |
   ```
   Full 8+ row multiples table goes to **附录 B**.
-- **三情景推导**: prob-weighted target, MoS, U/D, method-agreement.
-  Show the explicit causal chain (1-4 numbered steps) here — this is §4's
-  load-bearing argument. Full scenario arithmetic in **附录 B**.
+- **三情景推导**: prob-weighted target (the one in the thesis
+  `expected_return_source`; if the valuation one differs, name it as before the
+  thesis adjustment), MoS, U/D, method-agreement. Show the explicit causal chain (1-4
+  numbered steps) here — this is §4's load-bearing argument. When `mid_basis` is
+  `"scenarios"`, say that no multiple gave a value: MoS restates the valuation scenario
+  target, before the thesis adjustment. Full scenario arithmetic in **附录 B**.
 - **技术状态 + 入场窗口**: Markdown 支撑/阻力表 (NOT ASCII ladder):
   ```
   | 价位 | 类型 | 距现价 | 强度 |
@@ -337,7 +345,8 @@ is a quality view, not entry call") + snapshot multiples table.
 - **入场触发表**: Markdown table (信号 | 含义 | 行动). 3-5 rows from
   `thesis.conditions.entry_attractive_if`.
 - **失效触发表**: Markdown table (信号 | 失效逻辑 | 行动). 3-5 rows from
-  `thesis.conditions.thesis_invalid_if`.
+  `thesis.conditions.thesis_invalid_if`. An `Upside: ` row calls for a new thesis
+  run, never for an exit.
 - **风险表 + 监控清单**: 4-6-row **sorted-by-priority** Markdown table
   (风险 | 概率 H/M/L | 影响 H/M/L | 优先级 | 减缓). **NO** mermaid
   quadrantChart. Then a 3-5-item numbered monitor list right after.

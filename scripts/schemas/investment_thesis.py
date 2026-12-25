@@ -78,9 +78,9 @@ class ThesisMeta:
 @dataclass(frozen=True)
 class InvestmentThesis:
     meta: ThesisMeta
-    # ER / CE are None when valuation is genuinely not-computable (no per-share
-    # fair value — the ADR-ratio-unknown / un-anchorable cohort: TTDKY/MRAAY/
-    # ASX). Represented as null, NOT a fabricated 0.0 (producer-consumer.md #4:
+    # ER / CE are None when any scenario target is null or skipped (an unknown
+    # ADR ratio, a non-USD analyst quote: TTDKY/MRAAY/ASX), also beside a valid
+    # `mid` from methods. Represented as null, NOT a fabricated 0.0 (producer-consumer.md #4:
     # unknown is a failure, not zero). max_downside stays required — a
     # technical-structure proxy is a real value even when valuation is
     # un-anchorable.
@@ -149,8 +149,8 @@ def _optional_bounded_float(data: Mapping[str, Any], path: str, key: str,
     """Like _require_float, but the (still-required) key's VALUE may be null.
 
     Represents a genuinely not-computable metric (expected_return /
-    capital_efficiency when valuation has no per-share fair value — the
-    ADR-ratio-unknown / un-anchorable cohort like TTDKY/MRAAY/ASX). Per
+    capital_efficiency when any scenario target is null or skipped, e.g.
+    TTDKY/MRAAY/ASX). Per
     rules/producer-consumer.md #4, unknown must be null, NOT a fabricated 0.0;
     the portfolio_log review consumer already renders null ER/CE as "—". The
     key must still be PRESENT (explicit not-computable, not silent omission),
@@ -242,7 +242,7 @@ def validate_investment_thesis(data: Mapping[str, Any]) -> InvestmentThesis:
                           f"expected dict, got {type(data).__name__}")
 
     meta = _validate_meta(_require(data, "", "meta"))
-    # ER / CE may be null (not-computable: un-anchorable valuation). max_downside
+    # ER / CE may be null (see InvestmentThesis). max_downside
     # stays required — a technical-structure proxy is a real value regardless.
     er = _optional_bounded_float(data, "", "expected_return", _ER_MIN, _ER_MAX)
     md = _require_float(data, "", "max_downside", _MD_MIN, _MD_MAX)

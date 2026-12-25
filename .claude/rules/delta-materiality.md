@@ -41,10 +41,9 @@ a hundred carries a named whitelist outlet, and all but a few per cent carry
 neither a whitelist outlet nor a PR wire; the feed is dominated by MarketBeat,
 Yahoo, Benzinga, Stock Titan, GuruFocus, SeekingAlpha. Proportions, not counts,
 because the corpus grows with every run — `tests/test_news_materiality_consistency.py`
-re-measures it and fails if coverage ever climbs back. Note also that on a
-`finnhub_fallback` news file EVERY article carries a `Finnhub:*` label, so path
-(a) cannot fire on that feed at all. Whitelist-ONLY was therefore a gate that
-discarded almost every article (an aggregate — an occasional single-article
+re-measures it and fails if coverage ever climbs back. Note also that
+every row from Finnhub carries a `Finnhub:*` label, so path (a) cannot fire for
+such a row. Whitelist-ONLY was therefore a gate that discarded almost every article (an aggregate — an occasional single-article
 batch is 1/1 whitelisted): it scored
 a real ADBE CEO change `immaterial` because the batch held only non-whitelisted
 restatements, and the events layer then reused a snapshot from BEFORE the
@@ -55,8 +54,8 @@ pins that.
 
 **(c) Unresolved, conservatively** — the CATEGORY is material and the company is
 named, but the batch gives no way to settle whether the reports are independent
-(most stored batches carry no summary bodies at all — and it comes a whole batch
-at a time, so expect either titles-only or full bodies, not a percentage). Count it as material and record that credibility was unresolved. The
+(many rows carry no summary body, and one window mixes rows with and without
+one). Count it as material and record that credibility was unresolved. The
 asymmetry decides it: in the delta layer `material_count: 0` is what authorises
 REUSING the prior events snapshot, so low-signal is the permissive branch. A false
 material is not free — a positive count requires at least a `partial` refresh
@@ -74,7 +73,9 @@ is no third case, on any batch shape — 29 of 42 stored batches are titles-only
 where every article is at once unsettleable and a lone story nobody else carries.
 Do not use it as a tiebreaker. So is an item
 whose CATEGORY or company you cannot pin down: 1(c) escalates an unresolved
-SOURCE on a clearly material event, never an unidentifiable event.
+SOURCE on a clearly material event, never an unidentifiable event. **Except a
+`SEC EDGAR` row**: one whose event is unknown, or whose text is `[cut]` with nothing
+material in the rest, goes to `excluded_count`, never to low signal.
 
 ### Material content categories
 

@@ -5,15 +5,19 @@ filing structure extraction, and revenue-note extraction.
 Also provides the API /filings/items fallback.
 """
 
+import dataclasses
+import html as html_lib
 import re
 import sys
 import threading
+import time
 import urllib.parse
 from typing import Optional, Tuple
 from urllib.parse import urlparse
 
 from scripts.constants import BASE_URL, MIN_FILING_ITEM_CHARS
 from scripts.sources.common import (
+    HttpPolicy,
     http_get,
     safe_http_get_json,
     SEC_POLICY,
@@ -928,7 +932,8 @@ _cik_cache_loaded: bool = False
 _cik_cache_loading: bool = False
 
 
-def _resolve_cik(ticker: str) -> Tuple[str, Optional[AdapterError]]:
+def _resolve_cik(ticker: str, policy: HttpPolicy = SEC_POLICY,
+                 ) -> Tuple[str, Optional[AdapterError]]:
     """Resolve ticker → CIK via SEC company_tickers.json (cached).
 
     Returns: (cik_str, error). On success: (cik, None). On the ticker
@@ -947,7 +952,8 @@ def _resolve_cik(ticker: str) -> Tuple[str, Optional[AdapterError]]:
     import json as _json
     global _cik_cache_loaded, _cik_cache_loading
 
-    ticker_upper = ticker.upper()
+    # SEC spells share classes with a hyphen (BRK-B); both spellings are valid here.
+    ticker_upper = ticker.upper().replace(".", "-")
     src = "sec_edgar._resolve_cik"
     # ISS-199 (Loop28 cycle 1 fresh-session-15): true single-flight.
     # Decide leader/follower under the Condition; leader runs the
@@ -990,7 +996,7 @@ def _resolve_cik(ticker: str) -> Tuple[str, Optional[AdapterError]]:
         # branch (C3-H1 from Cycle 3); now consolidated.
         tickers_data = safe_http_get_json(
             "https://www.sec.gov/files/company_tickers.json",
-            policy=SEC_POLICY,
+            policy=policy,
             headers={"User-Agent": _SEC_UA},
         )
         # ISS-077 (Loop6): wire SEC_TICKER_MAP_SHAPE here. Pre-fix the
@@ -1070,6 +1076,151 @@ def _resolve_cik(ticker: str) -> Tuple[str, Optional[AdapterError]]:
         return _cik_cache.get(ticker_upper, ""), None
 
 
+def _fetch_submissions(ticker: str, src: str, policy: HttpPolicy = SEC_POLICY,
+                       ) -> AdapterResult:
+    """Fetch and validate a ticker's SEC submissions document.
+
+    data = {"cik": <10 digits>, "submissions": <raw document>}. NOT_FOUND
+    means SEC's ticker map does not hold the ticker, or SEC has no document
+    for its CIK. Transport and parse errors raise; the callers map them.
+    """
+    import json as _json
+
+    # ISS-143 (Loop14): _resolve_cik returns (cik, error). When error
+    # is set, surface the typed cause (RATE_LIMIT/UNAUTHORIZED/
+    # SHAPE_MISMATCH/UPSTREAM_ERROR) instead of collapsing all
+    # failures into NOT_FOUND. NOT_FOUND is reserved for "the
+    # SEC ticker map loaded successfully but the requested ticker
+    # is genuinely absent."
+    cik, resolve_error = _resolve_cik(ticker, policy)
+    if resolve_error is not None:
+        # ISS-216 (Loop31) + ISS-220 (Loop32 SF-A): preserve full
+        # child AdapterError metadata via canonical helper.
+        return AdapterResult.failed_from_child(
+            resolve_error,
+            source=src,
+            detail=(
+                f"CIK lookup failed for {ticker}: "
+                f"{resolve_error.detail}"
+            ),
+        )
+    if not cik:
+        print(
+            f"    SEC EDGAR submissions: ticker {ticker} not found in SEC tickers",
+            file=sys.stderr,
+        )
+        return AdapterResult.failed(
+            code=ErrorCode.NOT_FOUND,
+            detail=f"ticker {ticker} not found in SEC tickers",
+            source=src,
+        )
+
+    submissions_url = f"https://data.sec.gov/submissions/CIK{cik}.json"
+    try:
+        resp = http_get(
+            submissions_url,
+            policy=policy,
+            headers={"User-Agent": _SEC_UA},
+        )
+    except Exception as exc:
+        print(
+            f"    SEC EDGAR submissions: CIK {cik} fetch failed: {exc}",
+            file=sys.stderr,
+        )
+        raise
+
+    # Explicit 404 → NOT_FOUND mapping (per spec contract test).
+    if resp.status == 404:
+        return AdapterResult.failed(
+            code=ErrorCode.NOT_FOUND,
+            detail=f"HTTP 404 SEC submissions for CIK {cik}",
+            source=src,
+            upstream_status=404,
+        )
+
+    # C3-H1 (Codex Cycle 3): check status before JSON parse so an HTTP
+    # error surfaces as "HTTP 4xx/5xx" in the log rather than as
+    # JSONDecodeError hiding the actual fetch failure.
+    # ISS-066 (Loop4): per-status canonical mapping — match the same
+    # 4xx/5xx → ErrorCode dispatch used by HttpStatusError row in
+    # adapter_error_from_exception. Pre-fix mapped EVERYTHING to
+    # UPSTREAM_ERROR/non-retryable, hiding 429 RATE_LIMIT (retryable)
+    # and 401/403 UNAUTHORIZED. Mirror the dispatch table directly.
+    if resp.status >= 400:
+        msg = f"HTTP {resp.status} fetching SEC submissions for CIK {cik}"
+        print(
+            f"    SEC EDGAR submissions: CIK {cik} fetch failed: {msg}",
+            file=sys.stderr,
+        )
+        if resp.status in (401, 402, 403):
+            code = ErrorCode.UNAUTHORIZED
+            retryable = False
+        elif resp.status == 429:
+            code = ErrorCode.RATE_LIMIT
+            retryable = True
+        elif 500 <= resp.status < 600:
+            code = ErrorCode.UPSTREAM_ERROR
+            retryable = True
+        else:
+            code = ErrorCode.HTTP_STATUS
+            retryable = False
+        return AdapterResult.failed(
+            code=code,
+            detail=msg,
+            source=src,
+            upstream_status=resp.status,
+            retryable=retryable,
+        )
+    data = _json.loads(resp.body)
+    # ISS-220 Loop37 Sec-2: this path manually parses (custom 404 +
+    # per-status dispatch) and previously bypassed
+    # safe_http_get_json's post-parse JSON object-size cap.
+    # Apply the same cap here for parity with the canonical path.
+    from scripts.sources.common import _validate_json_object_size
+    _json_cap = (SEC_POLICY.max_decompressed_bytes or 64 * 1024 * 1024) * 4
+    _validate_json_object_size(data, max_bytes=_json_cap, url=submissions_url)
+
+    # v24 (T12+T13 review I1): validate raw SEC submissions shape —
+    # the plan explicitly required `validate_api_shape(...)` with
+    # SEC_SUBMISSIONS_SHAPE (T12 Step 1 bullet 3) but initial
+    # implementation imported the symbols without wiring the call.
+    # Protects against SEC JSON shape drift (e.g., cik/name renames,
+    # filings.recent layout change) by surfacing SHAPE_MISMATCH at
+    # the adapter boundary instead of silent .get()-fallback rot.
+    v = validate_api_shape(data, SEC_SUBMISSIONS_SHAPE)
+    if not v.ok:
+        return AdapterResult.failed_from_shape(v, source=src)
+    return AdapterResult.passed(data={"cik": cik, "submissions": data})
+
+
+def _filing_document_url(cik: str, acc: str, doc: str) -> Optional[str]:
+    """Archive URL of a filing's primary document, or None when malformed.
+
+    ISS-046 (Loop3): `acc` must match SEC's accession format and `doc` must be
+    a single quoted path segment, so a malformed upstream `primaryDocument`
+    containing `?`, `#`, `..` or `/` cannot inject path traversal or a query.
+    """
+    if not re.fullmatch(r"\d{10}-\d{2}-\d{6}", acc):
+        print(
+            f"    SEC EDGAR submissions: malformed accession "
+            f"{acc!r}; skipping",
+            file=sys.stderr,
+        )
+        return None
+    if ".." in doc or "/" in doc or "\\" in doc:
+        print(
+            f"    SEC EDGAR submissions: suspicious "
+            f"primaryDocument {doc!r}; skipping",
+            file=sys.stderr,
+        )
+        return None
+    return (
+        f"https://www.sec.gov/Archives/edgar/data/"
+        f"{cik.lstrip('0')}/{acc.replace('-', '')}/"
+        f"{urllib.parse.quote(doc, safe='')}"
+    )
+
+
 def lookup_filing_via_sec_submissions(
     ticker: str,
     filing_type: str = "10-K",
@@ -1087,114 +1238,12 @@ def lookup_filing_via_sec_submissions(
          "filing_type": ..., "filing_date": ...}
     On failure, returns AdapterResult.failed with NOT_FOUND.
     """
-    import json as _json
-
     src = "sec_edgar.lookup_filing_via_sec_submissions"
     try:
-        # ISS-143 (Loop14): _resolve_cik returns (cik, error). When error
-        # is set, surface the typed cause (RATE_LIMIT/UNAUTHORIZED/
-        # SHAPE_MISMATCH/UPSTREAM_ERROR) instead of collapsing all
-        # failures into NOT_FOUND. NOT_FOUND is reserved for "the
-        # SEC ticker map loaded successfully but the requested ticker
-        # is genuinely absent."
-        cik, resolve_error = _resolve_cik(ticker)
-        if resolve_error is not None:
-            # ISS-216 (Loop31) + ISS-220 (Loop32 SF-A): preserve full
-            # child AdapterError metadata via canonical helper.
-            return AdapterResult.failed_from_child(
-                resolve_error,
-                source=src,
-                detail=(
-                    f"CIK lookup failed for {ticker}: "
-                    f"{resolve_error.detail}"
-                ),
-            )
-        if not cik:
-            print(
-                f"    SEC EDGAR submissions: ticker {ticker} not found in SEC tickers",
-                file=sys.stderr,
-            )
-            return AdapterResult.failed(
-                code=ErrorCode.NOT_FOUND,
-                detail=f"ticker {ticker} not found in SEC tickers",
-                source=src,
-            )
-
-        submissions_url = f"https://data.sec.gov/submissions/CIK{cik}.json"
-        try:
-            resp = http_get(
-                submissions_url,
-                policy=SEC_POLICY,
-                headers={"User-Agent": _SEC_UA},
-            )
-        except Exception as exc:
-            print(
-                f"    SEC EDGAR submissions: CIK {cik} fetch failed: {exc}",
-                file=sys.stderr,
-            )
-            raise
-
-        # Explicit 404 → NOT_FOUND mapping (per spec contract test).
-        if resp.status == 404:
-            return AdapterResult.failed(
-                code=ErrorCode.NOT_FOUND,
-                detail=f"HTTP 404 SEC submissions for CIK {cik}",
-                source=src,
-                upstream_status=404,
-            )
-
-        # C3-H1 (Codex Cycle 3): check status before JSON parse so an HTTP
-        # error surfaces as "HTTP 4xx/5xx" in the log rather than as
-        # JSONDecodeError hiding the actual fetch failure.
-        # ISS-066 (Loop4): per-status canonical mapping — match the same
-        # 4xx/5xx → ErrorCode dispatch used by HttpStatusError row in
-        # adapter_error_from_exception. Pre-fix mapped EVERYTHING to
-        # UPSTREAM_ERROR/non-retryable, hiding 429 RATE_LIMIT (retryable)
-        # and 401/403 UNAUTHORIZED. Mirror the dispatch table directly.
-        if resp.status >= 400:
-            msg = f"HTTP {resp.status} fetching SEC submissions for CIK {cik}"
-            print(
-                f"    SEC EDGAR submissions: CIK {cik} fetch failed: {msg}",
-                file=sys.stderr,
-            )
-            if resp.status in (401, 402, 403):
-                code = ErrorCode.UNAUTHORIZED
-                retryable = False
-            elif resp.status == 429:
-                code = ErrorCode.RATE_LIMIT
-                retryable = True
-            elif 500 <= resp.status < 600:
-                code = ErrorCode.UPSTREAM_ERROR
-                retryable = True
-            else:
-                code = ErrorCode.HTTP_STATUS
-                retryable = False
-            return AdapterResult.failed(
-                code=code,
-                detail=msg,
-                source=src,
-                upstream_status=resp.status,
-                retryable=retryable,
-            )
-        data = _json.loads(resp.body)
-        # ISS-220 Loop37 Sec-2: this path manually parses (custom 404 +
-        # per-status dispatch) and previously bypassed
-        # safe_http_get_json's post-parse JSON object-size cap.
-        # Apply the same cap here for parity with the canonical path.
-        from scripts.sources.common import _validate_json_object_size
-        _json_cap = (SEC_POLICY.max_decompressed_bytes or 64 * 1024 * 1024) * 4
-        _validate_json_object_size(data, max_bytes=_json_cap, url=submissions_url)
-
-        # v24 (T12+T13 review I1): validate raw SEC submissions shape —
-        # the plan explicitly required `validate_api_shape(...)` with
-        # SEC_SUBMISSIONS_SHAPE (T12 Step 1 bullet 3) but initial
-        # implementation imported the symbols without wiring the call.
-        # Protects against SEC JSON shape drift (e.g., cik/name renames,
-        # filings.recent layout change) by surfacing SHAPE_MISMATCH at
-        # the adapter boundary instead of silent .get()-fallback rot.
-        v = validate_api_shape(data, SEC_SUBMISSIONS_SHAPE)
-        if not v.ok:
-            return AdapterResult.failed_from_shape(v, source=src)
+        fetched = _fetch_submissions(ticker, src)
+        if not fetched.ok:
+            return AdapterResult.failed_from_child(fetched.error, source=src)
+        cik, data = fetched.data["cik"], fetched.data["submissions"]
 
         # Step 3: Find the latest filing of the requested type
         recent = data.get("filings", {}).get("recent", {})
@@ -1207,35 +1256,9 @@ def lookup_filing_via_sec_submissions(
         for i, form in enumerate(forms):
             if form == filing_type:
                 acc = accessions[i]
-                acc_path = acc.replace("-", "")
-                doc = primary_docs[i]
-                # ISS-046 (Loop3): validate `acc` against SEC accession
-                # number regex (10-2-6 digit form NNNNNNNNNN-NN-NNNNNN)
-                # and quote `doc` as a single path segment so a malformed
-                # upstream `primaryDocument` containing `?`, `#`, `..`, `/`
-                # cannot inject path traversal or query into the SEC
-                # Archives URL.
-                if not re.fullmatch(r"\d{10}-\d{2}-\d{6}", acc):
-                    print(
-                        f"    SEC EDGAR submissions: malformed accession "
-                        f"{acc!r}; skipping",
-                        file=sys.stderr,
-                    )
+                url = _filing_document_url(cik, acc, primary_docs[i])
+                if url is None:
                     continue
-                # `safe=''` rejects `/?#`. Reject ".." early to be explicit
-                # about path traversal intent.
-                if ".." in doc or "/" in doc or "\\" in doc:
-                    print(
-                        f"    SEC EDGAR submissions: suspicious "
-                        f"primaryDocument {doc!r}; skipping",
-                        file=sys.stderr,
-                    )
-                    continue
-                safe_doc = urllib.parse.quote(doc, safe='')
-                url = (
-                    f"https://www.sec.gov/Archives/edgar/data/"
-                    f"{cik.lstrip('0')}/{acc_path}/{safe_doc}"
-                )
                 rd_raw = report_dates[i] if i < len(report_dates) else ""
                 rd = rd_raw if rd_raw else None
                 filing_date = dates[i] if i < len(dates) else ""
@@ -1300,6 +1323,210 @@ def lookup_filing_via_sec_submissions(
             source=src,
         )
 
+    except Exception as e:
+        return adapter_error_from_exception(e, source=src)
+
+
+# Forms that report an EVENT. Periodic reports (10-K/10-Q/20-F) are the fetch
+# layer's; Forms 3/4/144 are the insider category; 424B is left out because
+# banks file hundreds of note supplements and an equity raise also files an 8-K.
+# DEFA14A is left out: most are annual-meeting notices, and the deal or the
+# contest in the others has its own 8-K, 425 or proxy.
+_EVENT_FORMS = frozenset({
+    "8-K", "8-K12B", "8-K12G3", "6-K", "425", "SC TO-T", "SC TO-I", "SC TO-C", "SC 14D9", "SC14D9C",
+    "SC 13E3", "PREM14A", "DEFM14A", "PREM14C", "DEFM14C", "PREC14A", "DEFC14A",
+    "DFAN14A", "SC 13D", "SCHEDULE 13D", "25", "25-NSE", "NT 10-K", "NT 10-Q", "NT 20-F",
+})
+
+_8K_ITEMS = {
+    "1.01": "Entry into a Material Definitive Agreement",
+    "1.02": "Termination of a Material Definitive Agreement",
+    "1.03": "Bankruptcy or Receivership",
+    "1.04": "Mine Safety: Shutdowns and Patterns of Violations",
+    "1.05": "Material Cybersecurity Incidents",
+    "2.01": "Completion of Acquisition or Disposition of Assets",
+    "2.02": "Results of Operations and Financial Condition",
+    "2.03": "Creation of a Direct Financial Obligation",
+    "2.04": "Triggering Events That Accelerate a Financial Obligation",
+    "2.05": "Costs Associated with Exit or Disposal Activities",
+    "2.06": "Material Impairments",
+    "3.01": "Notice of Delisting or Failure to Satisfy a Listing Rule",
+    "3.02": "Unregistered Sales of Equity Securities",
+    "3.03": "Material Modification to Rights of Security Holders",
+    "4.01": "Changes in Certifying Accountant",
+    "4.02": "Non-Reliance on Previously Issued Financial Statements",
+    "5.01": "Changes in Control of Registrant",
+    "5.02": "Departure of Directors or Certain Officers; Election of "
+            "Directors; Appointment of Certain Officers",
+    "5.03": "Amendments to Articles of Incorporation or Bylaws",
+    "5.04": "Temporary Suspension of Trading Under Employee Benefit Plans",
+    "5.05": "Amendments to, or a Waiver of, the Code of Ethics",
+    "5.06": "Change in Shell Company Status",
+    "5.07": "Submission of Matters to a Vote of Security Holders",
+    "5.08": "Shareholder Director Nominations",
+    "7.01": "Regulation FD Disclosure",
+    "8.01": "Other Events",
+}
+
+# Another party can file these about the company, and the company files them
+# about OTHER companies. SEC's list does not say which, so the title must not.
+_THIRD_PARTY_FORMS = frozenset({
+    "425", "SC TO-T", "SC TO-C", "SC 13D", "SCHEDULE 13D", "SC 13E3", "PREC14A", "DEFC14A",
+    "DFAN14A", "25-NSE"})
+
+# Per 8-K item, for an 8-K's text before its first item, or per whole text of
+# another form. 186 of 201 8-Ks and 66 of 94 recent 6-Ks fit whole (2026-12-23);
+# a cut one that is not material costs a rerun.
+_FILING_EXCERPT_CHARS = 6000
+# The last cover seen ends at character 2,118 (85 filings). Past this, the same
+# words are the release's own.
+_6K_COVER_CHARS = 3000
+
+# The parts of a 6-K cover page, up to its last one (checked on 64 filings of
+# 16 issuers, 2026-12-23). A release can cite its annual report ("Form 40-F",
+# "Form 20-F or Form 40-F") and Rule 12g3-2(b), so "or" needs a check mark
+# before it or after "Form 40-F", and the rule needs the cover's own words.
+# After "Form 40-F" only a mark that is no list bullet (o, ü, ✓) and no clause
+# number "(x)" counts.
+# A letter can be a box (Wingdings: þ ý ü). A symbol box such as ☐ is a
+# non-word character, so \W* takes it. Naming it again, or not excluding it
+# from the run before a mark, makes a long run of boxes quadratic.
+_BOX = r"\W*(?:[oxþýü](?!\w)\W*)?"
+_MARKED_OR = r"[^\w¨☐☒☑✓✔]*(?:[¨☐☒☑✓✔]|[oxþýü](?!\w))\W*or\W*"
+_MARK_AFTER = r"(?=[\s\[]*(?:[☒☑]|[xþý](?!\w)))"
+_6K_COVER = re.compile(
+    rf"Form 20\W{{1,3}}F(?:{_BOX}|{_MARKED_OR})Form 40\W{{1,3}}F{_BOX}"
+    rf"|Form 20\W{{1,3}}F\W*or\W*Form 40\W{{1,3}}F{_MARK_AFTER}{_BOX}"
+    rf"|S\W{{1,3}}T\W{{1,3}}Rule\W*101\s*\(b\)\s*\([17]\){_BOX}"
+    rf"|Rule\W*101\s*\(b\)\s*\([17]\)\W*of\W*Regulation\W*S\W{{1,3}}T{_BOX}"
+    r"|attached annual report to security holders\W*|other Commission filing on EDGAR\W*"
+    rf"|Securities Exchange Act of 1934\W*Yes{_BOX}No{_BOX}"
+    r"|in connection with Rule 12g3-2\(b\)\W*(?:82\W*(?:\d+\W*)?)?(?:n/a\W*|not applicable\W*)?",
+    re.I)
+
+# The last words of an 8-K cover page (210 of 212 filings, 2026-12-24).
+_8K_COVER_END = re.compile(
+    rf"accounting standards provided pursuant to Section 13\(a\) of the Exchange Act{_BOX}", re.I)
+
+
+# A gap costs a rerun; a shell that hits its time limit (120 s by default)
+# stops the skill. So few tries, and no text is asked for after 60 seconds.
+_LIST_POLICY = dataclasses.replace(
+    SEC_POLICY, timeout_s=15.0, max_retries=2, retry_after_cap_s=10.0)
+_EXCERPT_POLICY = dataclasses.replace(SEC_FILING_POLICY, timeout_s=15.0, max_retries=1)
+_FILINGS_SECONDS = 60
+
+
+def _xml_text(body: str) -> str:
+    """`<a:name>v</a:name>` as `name: v`. SEC forms filed as data name their
+    values in the tags only."""
+    body = re.sub(r"<\?[^>]*>", " ", body)
+    body = re.sub(r"<(?:[\w.-]+:)?([\w.-]+)[^<>/]*>(?=\s*[^<\s])", r" \1: ", body)
+    return html_lib.unescape(re.sub(r"<[^>]*>", " ", body))
+
+
+def _filing_excerpt(url: str, form: str) -> Optional[str]:
+    """First characters of a filing AFTER its cover page (from the top when no
+    cover is found), ending in " [cut]" when it, or any part of an 8-K, is over
+    the limit; None when the request failed; "" when there is no text, or when
+    the parts of an 8-K give over 5 excerpts' worth of it.
+
+    A 6-K cover alone is ~1,300 characters of check boxes and signature
+    boilerplate, so an excerpt taken from the top never reaches the event. An
+    8-K gives that many characters of EACH part, which is an item or the text
+    before the first one: a long vote table (5.07) must not hide the merger
+    under 8.01.
+    """
+    try:
+        resp = http_get(url, policy=_EXCERPT_POLICY, headers={"User-Agent": _SEC_UA})
+        if resp.status >= 400:
+            raise ValueError(f"HTTP {resp.status}")
+        body = resp.body.decode("utf-8", "replace")
+        text = " ".join((_xml_text if url.endswith(".xml") else strip_html_tags)(body).split())
+    except Exception as exc:  # the caller reports an empty excerpt as a gap
+        print(f"    SEC EDGAR: {form} text unavailable: {exc}", file=sys.stderr)
+        return None
+    parts = [text]
+    if form.startswith("8-K"):
+        # What stands between the cover and the first item is an explanatory or
+        # introductory note: keep it. An item can quote the cover's last words, so
+        # look for them before the first item only.
+        parts = re.split(r"(?=\bItems?\s*\d\.\d\d)", text, flags=re.I)
+        cover = _8K_COVER_END.search(parts[0])
+        parts[0] = parts[0][cover.end():] if cover else parts[0]
+    elif form.startswith("6-K"):
+        text = re.sub(r"_+", " ", text)
+        cover = list(_6K_COVER.finditer(text[:_6K_COVER_CHARS]))
+        text = text[cover[-1].end():] if cover else text
+        # A release can say "duly authorized" too: end at the signature's own words.
+        text = re.sub(r"SIGNATURES?\s+Pursuant to the requirements.{0,400}?"
+                      r"there(?:unto|to) duly authori[sz]ed\W*", "", text, flags=re.I)
+        parts = [text]
+    parts = [p.strip() for p in parts if p.strip()]
+    excerpt = " ".join(p[:_FILING_EXCERPT_CHARS].strip() for p in parts)
+    if len(excerpt) > 5 * _FILING_EXCERPT_CHARS:
+        print(f"    SEC EDGAR: {form} text too long: {len(parts)} item headings",
+              file=sys.stderr)
+        return ""
+    cut = any(len(p) > _FILING_EXCERPT_CHARS for p in parts)
+    return excerpt + " [cut]" if cut else excerpt
+
+
+def list_filings_since(ticker: str, since: str) -> AdapterResult:
+    """Event filings dated on or after `since` (ISO day), as news articles.
+
+    data = {"filings": [{title, source, published_at, summary, url,
+    accession_number}, ...]}. PARTIAL when SEC's recent page starts inside
+    the window and older pages exist, or holds a filing without a date. A
+    filing whose text could not be read keeps its row with an empty `summary`;
+    after the first failed request, or `_FILINGS_SECONDS`, no more text is asked for.
+    """
+    src = "sec_edgar.list_filings_since"
+    try:
+        start, reading = time.monotonic(), True
+        fetched = _fetch_submissions(ticker, src, _LIST_POLICY)
+        if not fetched.ok:
+            return AdapterResult.failed_from_child(fetched.error, source=src)
+        cik, subs = fetched.data["cik"], fetched.data["submissions"]
+        recent = subs["filings"]["recent"]
+        items_col = recent.get("items") or []
+        out = []
+        for i, form in enumerate(recent["form"]):
+            day = recent["filingDate"][i]
+            if day < since or form.removesuffix("/A") not in _EVENT_FORMS:
+                continue
+            acc = recent["accessionNumber"][i]
+            # `xsl…/primary_doc.xml` is SEC's rendered view of `primary_doc.xml`.
+            doc = re.sub(r"^xsl[^/]+/", "", recent["primaryDocument"][i])
+            # Without a document name the URL is the filing's directory page.
+            url = _filing_document_url(cik, acc, doc) if doc else None
+            codes = str(items_col[i] if i < len(items_col) else "").split(",")
+            reading = reading and time.monotonic() - start < _FILINGS_SECONDS
+            summary = _filing_excerpt(url, form) if url and reading else ""
+            reading = reading and summary is not None
+            names = "; ".join(f"Item {c} {_8K_ITEMS[c]}" for c in codes if c in _8K_ITEMS)
+            title = (f"{form} filed by or about {subs['name']}"
+                     if form.removesuffix("/A") in _THIRD_PARTY_FORMS
+                     else f"{subs['name']} files {form}")
+            out.append({
+                "title": title + (f": {names}" if names else ""),
+                "source": "SEC EDGAR",
+                "published_at": day,
+                "summary": summary or "",
+                "url": url or "",
+                "accession_number": acc,
+            })
+        data = {"filings": out}
+        dates = [d for d in recent["filingDate"] if d]
+        undated = len(recent["filingDate"]) - len(dates)
+        detail = f"SEC lists {undated} filing(s) without a date" if undated else ""
+        if not detail and subs["filings"].get("files") and (not dates or min(dates) >= since):
+            detail = (f"SEC's recent page starts {min(dates) if dates else 'empty'}; "
+                      f"older pages were not read back to {since}")
+        if detail:
+            return AdapterResult.partial(data=data, error=AdapterError(
+                code=ErrorCode.NOT_FOUND, detail=detail, source=src, retryable=False))
+        return AdapterResult.passed(data=data)
     except Exception as e:
         return adapter_error_from_exception(e, source=src)
 

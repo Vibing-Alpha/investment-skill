@@ -183,7 +183,7 @@ Role: Build the strongest possible case that the hypothesis IS correct.
 - Re-examine existing data (bq_analysis, valuation, technical, events)
   through the lens of "assume the hypothesis is true"
 - Optionally WebSearch for supporting evidence (not required — quality
-  over quantity)
+  over quantity): at most 5 calls; when a call is refused, omit the claim
 - Construct: if hypothesis is correct, what is the fair value? What is
   the expected trajectory? What catalysts would confirm it?
 - Output: `alpha_advocate.json`
@@ -195,7 +195,7 @@ and the market is right.
 
 - Re-examine the same data through the lens of "the market is efficient
   and has already considered this"
-- Optionally WebSearch for refuting evidence
+- Optionally WebSearch for refuting evidence, under the same limit
 - Construct: why has the market priced it this way? What do smart
   participants know that makes the current price correct? What
   historical precedents show this type of thesis failing?
@@ -266,7 +266,7 @@ does not split the difference or hedge every statement.
   "pre_mortem": "Specific failure narrative...",
   "kill_criteria": [
     {"condition": "Q3 <FYxxxx> gross margin < 60%", "check_date": "<YYYY-MM-DD>", "source": "[Filing: Q3 <FYxxxx> 10-Q]"},
-    {"condition": "HBM ASP declines >10% QoQ", "check_date": "<YYYY-MM-DD>", "source": "[WebSearch: trendforce_hbm_pricing]"}
+    {"condition": "HBM ASP declines >10% QoQ", "check_date": "<YYYY-MM-DD>", "source": "[WebSearch: TrendForce, https://<url>, accessed <YYYY-MM-DD>]"}
   ],
   "conditional_valuation": {
     "if_hypothesis_correct": {"fair_value_range": [400, 500], "er_pct": 15.2, "ce": 0.45},

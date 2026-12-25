@@ -186,8 +186,8 @@ Step 2: Adjusted invested capital
    2026 notes sat there at 2025-09-30 and were settled a year later.
    Add back only a current_debt that is no larger than current
    liabilities and passes score-fundamental's impossible-debt check; when
-   it fails or a field is missing, leave that period's Core ROIC out and
-   say why)
+   it fails, a field is missing or Adjusted_IC is not positive, leave that
+   period's Core ROIC out and say why)
 
 Step 3: Core business ROIC
   Core_ROIC = FCF / Adjusted_IC

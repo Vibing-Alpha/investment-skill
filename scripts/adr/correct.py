@@ -212,6 +212,7 @@ def compute_adr_valuation_correction(
     # first attempt re-declared this beside the `_cumulative_cf_diag` init,
     # which runs AFTER the conversion, so the flag was always False at the
     # detector and converted D&A was judged as if it were single-basis).
+    # With the flag set, the detector judges the D&A amounts as filed.
     _fx_converted = False
     result = {
         "is_adr": is_adr,
@@ -810,6 +811,7 @@ def compute_adr_valuation_correction(
         adr_ratio = _snap_deposit_ratio(raw_ratio)
         if adr_ratio is None:
             result["correction_status"] = "skipped"
+            result["refused_adr_ratio"] = raw_ratio
             result["skip_reason"] = (
                 f"implied ADR ratio {raw_ratio:.3f} (shares {latest_shares:,.0f} / "
                 f"ADR units {adr_units:,.0f} from market_cap / price) is not a "
@@ -818,6 +820,9 @@ def compute_adr_valuation_correction(
             )
             result.pop("message", None)
             return emit_dl3c_root_marker(result)
+        # Known from here on, whatever later refuses the EPS: the fetch arms
+        # the per-share guard of an unlisted ADR with it.
+        result["adr_ratio"] = adr_ratio
 
     # Post-impl ISS-014 (fresh-loop1): fail-close when net_income is absent
     # or non-numeric on ANY consumed income row. Pre-fix `_sf(None) → 0`

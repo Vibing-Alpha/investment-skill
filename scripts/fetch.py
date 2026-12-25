@@ -15,6 +15,7 @@ CLI:
 """
 
 import argparse
+import copy
 import json
 import math
 import os
@@ -42,10 +43,13 @@ from scripts.constants import (
 )
 from scripts.cli_utils import write_output as _cli_write_output
 from scripts.corporate_actions import (
+    SHARE_BASIS_UNVERIFIED,
+    SHARE_COUNT_BELOW_COMPANY_CAP,
     _BALANCE_SHARE_KEYS,
     build_split_record,
     latest_share_row,
     share_basis_verdict,
+    splits_after,
 )
 from scripts.cli_utils import write_text_atomic as _cli_write_text_atomic
 from scripts.cli_utils import (
@@ -320,13 +324,13 @@ def _repair_financials_currency_marker(financial_output: Dict) -> None:
     """Detect + self-validating repair of mixed-currency statements at the
     02_financial_data.json save boundary.
 
-    The mix is created by the H-block's `compute_adr_valuation_correction`,
-    which runs DL3c `apply_fx_conversion` IN PLACE on the shared statements,
-    converting only the ADR_CORRECT_MONEY_FIELDS set to USD and leaving the rest native.
-    Run AFTER that (here, on the final saved object) so the repair sees the mix
-    and converts the remaining native fields to USD. On success the statement
-    is fully USD + carries a `currency_consistency` repaired marker; on
-    unrepairable it is flagged so extract_fcf / historical_multiples fail-close.
+    The fetch itself no longer makes such a mix: until 2026-12-25 its ADR
+    checks converted some columns of the shared rows in place, now they work on
+    a copy. This stays for a provider that sends one. On rows tagged USD the
+    repair takes the ADR_CORRECT_MONEY_FIELDS columns as the USD ones and
+    re-validates the statement identities; a set that does not fit, or carries
+    another tag, is flagged and left as filed. extract_fcf /
+    historical_multiples find the mix themselves and fail-close.
     """
     from scripts.schemas.currency_consistency import (
         detect_mixed_currency,
@@ -339,46 +343,47 @@ def _repair_financials_currency_marker(financial_output: Dict) -> None:
         print(
             f"    [WARN] mixed-currency statements REPAIRED to USD (implied FX "
             f"{repair['implied_fx_by_period']}, "
-            f"{len(repair.get('converted_fields', []))} fields). The ADR valuation "
-            f"correction converts only the ADR_CORRECT_MONEY_FIELDS set in place; the "
-            f"remaining native fields are reconciled here.",
+            f"{len(repair.get('converted_fields', []))} fields).",
             file=sys.stderr,
         )
     else:
+        tag = repair.get("non_usd_tag")
+        if tag is None:
+            premise = ("Statement rows are tagged currency:'USD' but some money "
+                       "fields are in the native currency.")
+            way_out = (", or recompute on one currency basis via "
+                       "detector.implied_fx")
+        else:
+            premise = (f"At least one statement row is tagged currency:{tag!r}, and "
+                       "gross profit does not reconcile with revenue: some money "
+                       "fields may not be in the currency of their row's tag.")
+            way_out = ""
         financial_output["currency_consistency"] = {
             "status": "mixed_unrepairable",
             "detector": detect_mixed_currency(financial_output.get("income_statements", [])),
             "violations": repair.get("violations", []),
             "reason": repair.get("reason"),
-            # Self-document the partial-conversion trap. The rows are left in the
-            # post-H-block mix (ADR_CORRECT_MONEY_FIELDS set in USD, rest native) but each
-            # row STILL carries currency:"USD" — load-bearing for the valuation/FX
-            # producers, so the tag must stay "USD". Those producers do NOT read
-            # this marker, and none double-converts: extract_fcf +
-            # historical_multiples independently fail-close by RE-RUNNING
-            # detect_mixed_currency() on the income rows (status "mixed"), while
-            # adr.correct gates on the row currency tag. The gap THIS warning
+            # Self-document the trap. No valuation producer reads this marker:
+            # extract_fcf + historical_multiples RE-RUN detect_mixed_currency()
+            # on the income rows, whatever their tag, and fail-close; adr.correct
+            # has no detector and goes by the row tag alone. The gap THIS warning
             # closes is the non-fail-close consumers: the score-business LLM
-            # scoring agents read raw rows directly, have no detector re-run, and
-            # would trust the USD tag and compute currency-mixed ratios. The score
-            # prompts gate on this warning / the marker status.
+            # scoring agents read raw rows directly and would trust the tag and
+            # compute currency-mixed ratios. The score prompts gate on this
+            # warning / the marker status.
             "partial_conversion_warning": (
-                "Statement rows are tagged currency:'USD' but only the 12-field "
-                "master set was FX-converted; the remaining money fields are "
-                "still in the native currency. Any cross-field ratio computed "
+                f"{premise} Any cross-field ratio computed "
                 "from these raw rows (gross/operating margin, current ratio, "
                 "cash ratio, total_liabilities/equity, etc.) is currency-MIXED "
                 "and WRONG. Do not compute ratios from these rows — source them "
-                "from company-reported figures (filings/WebSearch), or recompute "
-                "on one currency basis via detector.implied_fx. The USD row tag "
-                "exists only to stop downstream FX producers double-converting."
+                f"from company-reported figures (filings/WebSearch){way_out}."
             ),
         }
         print(
             f"    [WARN] mixed-currency statements NOT repairable "
             f"({repair.get('reason') or repair.get('violations')}). Downstream "
-            f"FCF/multiples producers re-detect the mix and fail-close; raw rows "
-            f"stay partially-converted (tagged USD) — ratios from them are mixed.",
+            f"FCF/multiples producers re-detect the mix and fail-close; the raw "
+            f"rows are saved as they came, and ratios from them are wrong.",
             file=sys.stderr,
         )
 
@@ -388,21 +393,16 @@ def _growth_stock_mode_reconciled(
 ) -> Dict:
     """Run growth-stock-mode detection on currency-RECONCILED financials.
 
-    The H-block (`compute_adr_valuation_correction`) leaves `financials_data`
-    in a per-field currency mix (ADR_CORRECT_MONEY_FIELDS set in USD, rest native JPY).
     Growth-stock-mode reads balance-sheet `cash_and_equivalents` +
-    `current_investments` + `total_assets`, so a naive detect computes
-    cash_ratio from USD cash + native investments over a native total_assets —
-    a dimensionally-invalid value (MRAAY 2025-09-30: 0.011 vs the true ~0.20).
+    `current_investments` + `total_assets`, so on rows that mix currencies a
+    naive detect computes cash_ratio from USD cash + native investments over a
+    native total_assets (MRAAY 2025-09-30: 0.011 vs the true ~0.20).
 
     Reconcile the mix to all-USD FIRST (detect-gated, so a no-op on clean /
     consistent statements — non-ADR paths are untouched), THEN detect. The
     reconcile stamps the `currency_consistency` marker on `financials_data` in
     place; the 02_financial_data save boundary carries that marker onto the
-    saved object, making the repair call there an idempotent no-op. The mix's
-    only money-field consumer between the H-block and the save is this detector
-    (`_reconcile_market_cap` reads share counts only), so reconciling here is
-    safe and does not perturb other readers.
+    saved object, making the repair call there an idempotent no-op.
     """
     from scripts.adr.detect import detect_growth_stock_mode
 
@@ -590,6 +590,17 @@ _EV_LINKED_NUMERATOR_FIELDS = (
     "enterprise_value_to_ebitda_ratio",
     "enterprise_value_to_revenue_ratio",
 )
+_CAP_OR_EV_FIELDS = (
+    "market_cap", "enterprise_value", *_CAP_LINKED_NUMERATOR_FIELDS,
+    *_CAP_LINKED_DENOMINATOR_FIELDS, *_EV_LINKED_NUMERATOR_FIELDS,
+)
+
+
+# `filled_from_profile` is not `filled`: that one is price x shares, and the
+# valuation prompt drops its rescaled fields when the share basis is unverified.
+_CAP_OVERRIDES = ("corrected", "filled", "filled_from_profile")
+
+_MAX_STATEMENT_AGE_DAYS = 500
 
 
 def _is_finite_number(v) -> bool:
@@ -600,6 +611,7 @@ def _is_finite_number(v) -> bool:
 def _propagate_market_cap_to_metrics(
     metrics_snapshot: Dict,
     reconciliation: Optional[Dict],
+    pre_yahoo_fields: frozenset = frozenset(),
 ) -> Optional[Dict]:
     """Propagate a price_data market-cap reconciliation into metrics_snapshot.
 
@@ -621,14 +633,20 @@ def _propagate_market_cap_to_metrics(
     mirroring the price_data record.
 
     No-op (returns None) unless the reconciliation actually overrode the cap
-    (status corrected|filled). When the snapshot has no usable stale cap to
+    (`_CAP_OVERRIDES`). When the snapshot has no usable stale cap to
     ratio against, the cap is still aligned to the reconciled truth but the
     derived multiples are left as-is and flagged (multiples_rescaled=False) —
     never emit a wrong rescale.
+
+    `pre_yahoo_fields`: the `_CAP_OR_EV_FIELDS` that had a value before the
+    Yahoo fallback ran. A figure moves only when it and the snapshot's cap are
+    both in the set or both outside it: the cap ratio says nothing about a
+    figure built on another source's cap. `data_source` cannot tell, Yahoo
+    stamps it on a row it filled in part.
     """
     if not isinstance(metrics_snapshot, dict):
         return None
-    if not reconciliation or reconciliation.get("status") not in ("corrected", "filled"):
+    if not reconciliation or reconciliation.get("status") not in _CAP_OVERRIDES:
         return None
     reconciled_cap = reconciliation.get("to")
     if not (_is_finite_number(reconciled_cap) and reconciled_cap > 0):
@@ -661,15 +679,18 @@ def _propagate_market_cap_to_metrics(
 
     cap_ratio = reconciled_cap / stale_cap
     rescaled = []
+    other_source = {
+        f for f in _CAP_OR_EV_FIELDS if metrics_snapshot.get(f) is not None
+        and (f in pre_yahoo_fields) != ("market_cap" in pre_yahoo_fields)}
 
     for field in _CAP_LINKED_NUMERATOR_FIELDS:
         v = metrics_snapshot.get(field)
-        if _is_finite_number(v):
+        if _is_finite_number(v) and field not in other_source:
             metrics_snapshot[field] = v * cap_ratio
             rescaled.append(field)
     for field in _CAP_LINKED_DENOMINATOR_FIELDS:
         v = metrics_snapshot.get(field)
-        if _is_finite_number(v):
+        if _is_finite_number(v) and field not in other_source:
             metrics_snapshot[field] = v / cap_ratio
             rescaled.append(field)
 
@@ -678,7 +699,7 @@ def _propagate_market_cap_to_metrics(
     # including exactly 0 (where net_debt == -stale_cap, so EV_new = Δcap).
     ev_old = metrics_snapshot.get("enterprise_value")
     ev_ratio = None
-    if _is_finite_number(ev_old):
+    if _is_finite_number(ev_old) and "enterprise_value" not in other_source:
         ev_new = ev_old + (reconciled_cap - stale_cap)
         metrics_snapshot["enterprise_value"] = ev_new
         # EV multiples scale by the EV ratio, but only when the old EV is
@@ -688,16 +709,179 @@ def _propagate_market_cap_to_metrics(
             ev_ratio = ev_new / ev_old
             for field in _EV_LINKED_NUMERATOR_FIELDS:
                 v = metrics_snapshot.get(field)
-                if _is_finite_number(v):
+                if _is_finite_number(v) and field not in other_source:
                     metrics_snapshot[field] = v * ev_ratio
                     rescaled.append(field)
 
     record["cap_ratio"] = cap_ratio
     record["ev_ratio"] = ev_ratio
     record["fields_rescaled"] = rescaled
-    record["multiples_rescaled"] = True
+    record["multiples_rescaled"] = bool(rescaled) or not other_source
     metrics_snapshot["market_cap_reconciliation"] = record
     return record
+
+
+def _snapshot_in_usd(metrics: Optional[Dict]) -> bool:
+    """False when the snapshot names another currency: FMP states a non-USD
+    filer's `market_cap` in that currency, beside a USD price."""
+    if not isinstance(metrics, dict):
+        return False
+    ccy = metrics.get("currency")
+    return not ccy or str(ccy).strip().upper() == "USD"
+
+
+# Above this multiple of the reported count, at the higher of price and previous
+# close, the company profile's cap says the count is not the whole company. Of 90
+# stored runs only three pass it (COHR 1.258, ASTS 1.299, SPCX 2.272); the next is
+# SPCX's later run at 1.137.
+_COMPANY_CAP_MULTIPLE = 1.25
+
+
+def _settle_market_cap(price_data: Dict, metrics_data: Dict, company_data: Dict,
+                       financials_data: Dict, *, is_adr: bool, split_record,
+                       basis_check: Dict, pre_yahoo_fields: frozenset) -> None:
+    """Decide the run's market cap, record how, and re-price the snapshot.
+
+    price x shares first (`_reconcile_market_cap`). Without a cap after that,
+    the company profile's, which is a current quote: within 2% of price x
+    shares on 60 of 81 stored runs. The metrics snapshot's own cap is last: it
+    trails the price (CRWD 217B vs 263B, SPCX 1,765B vs 2,032B, ANT 1,027B vs
+    1,843B were all served as the current cap). A snapshot that `basis_check`
+    calls mismatched is no source at all: the cap stays unknown. Nor is an
+    ADR's when a split can explain the gap: its share unit is not confirmed,
+    and the ADR correction would derive a deposit ratio from that cap.
+
+    The profile's cap also replaces a price x shares that it exceeds by over
+    25%, at the previous close too: the filing's count then leaves out a share
+    class or a recent issue (COHR 155.5M served, 195.6M for the same date
+    six days later). A lower profile cap proves nothing.
+
+    An ADR has no price x shares record, and its snapshot is not re-priced.
+    """
+    price_data = price_data if isinstance(price_data, dict) else {}
+    if not price_data.get("price"):
+        return
+
+    def _cap(src):
+        v = src.get("market_cap") if isinstance(src, dict) else None
+        return v if _is_finite_number(v) and v > 0 else None
+
+    rec = _reconcile_market_cap(price_data, financials_data, is_adr=is_adr,
+                                split_record=split_record)
+    if _cap(price_data) is None:
+        profile_cap = _cap(company_data)
+        if profile_cap is not None:
+            price_data["market_cap"] = profile_cap
+            if not is_adr:
+                rec = {"status": "filled_from_profile", "to": profile_cap,
+                       "reason": "provider_market_cap_missing",
+                       **({"refused": rec} if rec else {})}
+        elif basis_check["status"] == "mismatch" or (is_adr and "reason" in basis_check):
+            price_data["market_cap"] = None
+        elif _snapshot_in_usd(metrics_data):
+            price_data["market_cap"] = _cap(metrics_data)
+            # Judged as a price-file cap is: over 25% off price x shares, even
+            # a weighted count is the closer of the two.
+            again = _reconcile_market_cap(price_data, financials_data,
+                                          is_adr=is_adr, split_record=split_record)
+            if again and again["status"] == "corrected":
+                rec = again
+    profile_cap = _cap(company_data)
+    # A count that was priced, or a weighted average refused only for a fill.
+    if profile_cap and rec and (
+            rec["status"] in ("filled", "corrected")
+            or (rec.get("refused") or {}).get("reason") == "weighted_average_share_count"):
+        shares, as_of = latest_share_row(financials_data)
+        implied = price_data["price"] * shares
+        # The profile can lag by a session: after a fall its cap must exceed the
+        # count at the previous close as well.
+        previous = price_data.get("previous_close")
+        bar = max(implied, previous * shares) if _is_finite_number(previous) else implied
+        if profile_cap > _COMPANY_CAP_MULTIPLE * bar:
+            price_data["market_cap"] = profile_cap
+            rec = {"status": "filled_from_profile", "to": profile_cap,
+                   **({"from": rec["from"]} if "from" in rec else {}),
+                   "reason": SHARE_COUNT_BELOW_COMPANY_CAP,
+                   "refused": {
+                       "status": "skipped", "reason": SHARE_BASIS_UNVERIFIED,
+                       "detail": (
+                           f"the reported share count {shares:,.0f} ({as_of}) x "
+                           f"price is {implied:,.0f}, below the company's own cap "
+                           f"of {profile_cap:,.0f}: the count leaves out a share "
+                           "class or a recent issue, so no per-share or "
+                           "price x shares figure uses it"),
+                       "shares_as_of": as_of}}
+    if not rec or rec["status"] == "consistent":
+        return
+    price_data["market_cap_reconciliation"] = rec
+    if rec["status"] == "skipped":
+        print(f"    market_cap NOT reconciled ({rec['reason']}): {rec['detail']}",
+              file=sys.stderr)
+        return
+    if _snapshot_in_usd(metrics_data):
+        _propagate_market_cap_to_metrics(metrics_data, rec, pre_yahoo_fields)
+    print(f"    market_cap reconciled ({rec['status']}): {rec.get('from')} -> "
+          f"{rec['to']:.0f}", file=sys.stderr)
+
+
+_BASIS_RATIO_RANGE = (0.75, 1.33)
+_SNAPSHOT_BASIS_FIELDS = (
+    *_CAP_LINKED_NUMERATOR_FIELDS, *_CAP_LINKED_DENOMINATOR_FIELDS,
+    *_EV_LINKED_NUMERATOR_FIELDS, "enterprise_value", "earnings_per_share",
+    "book_value_per_share", "free_cash_flow_per_share",
+)
+
+
+def _snapshot_basis_check(metrics: Optional[Dict], financials: Optional[Dict],
+                          split_record=None) -> Dict:
+    """Are the snapshot's per-share figures in the statements' currency and
+    share unit? Book value per share x shares must reach the equity of the
+    same period. TSM 31.4x (TWD labelled USD), MDA 1.43x (CAD); every other
+    stored pair is 0.85-1.15.
+    A split after that period can explain any gap (restated per-share figures
+    beside the count as filed), so there nothing is claimed."""
+    metrics = metrics if isinstance(metrics, dict) else {}
+    rows = (financials if isinstance(financials, dict) else {}).get("balance_sheets")
+    period = metrics.get("report_period")
+    row = next((r for r in rows if isinstance(r, dict) and period
+                and r.get("report_period") == period), {}
+               ) if isinstance(rows, list) else {}
+    values = (metrics.get("book_value_per_share"), row.get("outstanding_shares"),
+              row.get("shareholders_equity"))
+    if not all(map(_is_finite_number, values)) or 0 in values[1:]:
+        return {"status": "unchecked", "report_period": period}
+    ratio = values[0] * values[1] / values[2]
+    low, high = _BASIS_RATIO_RANGE
+    out = {"status": "consistent" if low <= ratio <= high else "mismatch",
+           "report_period": period, "ratio": round(ratio, 3)}
+    splits = splits_after(split_record, period)
+    if out["status"] == "mismatch" and splits:
+        out.update(status="unchecked", reason=f"split(s) {splits} after that period")
+    return out
+
+
+def _withhold_mismatched_snapshot(metrics: Optional[Dict], check: Dict, *,
+                                  price_cap) -> None:
+    """Attach `basis_check`; on a mismatch null every price, EV and per-share
+    figure. Withheld, not converted: the cause (currency, ADR ratio, a large
+    issuance) is not known, and each can be recomputed from the statements."""
+    if not metrics:
+        return
+    metrics["basis_check"] = check
+    if check["status"] != "mismatch":
+        return
+    withheld = [f for f in _SNAPSHOT_BASIS_FIELDS if metrics.get(f) is not None]
+    for f in withheld:
+        metrics[f] = None
+    # The price file's cap is in USD; the row keeps its own currency label.
+    metrics["market_cap"] = price_cap if _snapshot_in_usd(metrics) else None
+    check["withheld_fields"] = withheld
+    # A field listed as re-priced is read as current and usable.
+    record = metrics.get("market_cap_reconciliation")
+    if record:
+        record["fields_rescaled"] = [
+            f for f in record["fields_rescaled"] if f not in withheld]
+        record["multiples_rescaled"] = bool(record["fields_rescaled"])
 
 
 # ---------------------------------------------------------------------------
@@ -1857,7 +2041,8 @@ def derive_overall_validation_status(category_statuses: Dict) -> str:
     """Top-level `00_validation.status` from the per-category map.
 
     ONE implementation (producer-consumer rule #3), shared by the fetch
-    pipeline and the Step-4.5 two-phase validation merge (probe-2 C2 — the
+    pipeline and the two-phase validation merge that
+    `scripts.score_business.step data` runs (probe-2 C2 — the
     merge previously kept phase-2's SUBSET-LOCAL top-level status as
     terminal truth, so a clean merged category map stayed labeled PARTIAL
     and contradicted its own categories).
@@ -2128,12 +2313,8 @@ def _reconcile_financials_currency(financial_output: dict) -> None:
             f"row[0] consumer gate insufficient (loop3 cycle-4 FIX-4.1)"
         )
 
-    # NOTE: mixed-currency detection + repair does NOT run here. The mix is
-    # created LATER (the H-block's compute_adr_valuation_correction runs DL3c
-    # apply_fx_conversion in place, converting only the ADR_CORRECT_MONEY_FIELDS set to
-    # USD). Running detect here would see the still-consistent pre-H-block
-    # statement and miss it. The detect+repair therefore runs at the
-    # financial_output save boundary — see `_repair_financials_currency_marker`.
+    # NOTE: mixed-currency detection + repair does NOT run here but on the rows
+    # that are saved — see `_repair_financials_currency_marker`.
 
 
 # ---------------------------------------------------------------------------
@@ -2171,6 +2352,7 @@ def _main_impl(
     fetch_filing_metadata_from_fmp_fn: Optional[Callable] = None,
     run_fmp_fallback_fn: Optional[Callable] = None,
     fetch_segmented_from_fmp_fn: Optional[Callable] = None,
+    fetch_insider_from_fmp_fn: Optional[Callable] = None,
 ) -> int:
     """Core implementation accepting injected callables.
 
@@ -2855,21 +3037,29 @@ def _main_impl(
     # ==================================================================
     if _should_fetch("04_insider_data"):
         print("\n[G] Fetching Insider Data...", file=sys.stderr)
-        insider_result = fetch_insider_data(ticker)
+        # FMP first: 100 rows a page, where FDS serves 10, so it alone reaches
+        # back the six months the events prompt asks for.
+        insider_result = (fetch_insider_from_fmp_fn(ticker, system_date_str)
+                          if fetch_insider_from_fmp_fn else None)
+        if insider_result is None or insider_result.status == "FAILED":
+            if insider_result is not None:
+                print(f"    FMP insider trades refused: {insider_result.error.code.value} "
+                      f"{insider_result.error.detail}", file=sys.stderr)
+            insider_result = fetch_insider_data(ticker, as_of=system_date_str)
         insider_data = insider_result.data if isinstance(insider_result.data, dict) else {}
         category_statuses["insider"] = _derive_category_status(
             insider_result,
             extra_keys={
                 "trade_count": insider_data.get("count", 0),
                 "summary": insider_data.get("summary", {}),
-                # The window the summary totals span; `truncated` (from
-                # meta) says whether the provider cut it short.
+                # `window_start` to `window_end` is what the summary totals
+                # span; `six_months_complete` says whether it is whole.
                 **({"coverage": insider_data["coverage"]}
                    if isinstance(insider_data.get("coverage"), dict) else {}),
             },
         )
         print(
-            f"    Status: {insider_result.status} ({insider_data.get('count', 0)} trades)",
+            f"    Status: {insider_result.status} ({insider_data.get('count', 0)} trades kept)",
             file=sys.stderr,
         )
     else:
@@ -3131,6 +3321,12 @@ def _main_impl(
     _yf_inputs_ready = _inputs_fetched(
         category_statuses, "financials", "metrics", "company",
     )
+    # Taken before the call, which fills the same dict in place. The fallback
+    # discards a row that carries "error", so nothing in one counts.
+    _pre_yahoo_fields = frozenset(
+        f for f in _CAP_OR_EV_FIELDS
+        if metrics_data and "error" not in metrics_data
+        and metrics_data.get(f) is not None)
     if run_yfinance_fallback_fn is not None and _yf_inputs_ready:
         try:
             fallback_outcome = run_yfinance_fallback_fn(
@@ -3302,6 +3498,8 @@ def _main_impl(
     # Placed after profile resolution and BEFORE all ADR-gated consumers
     # (validation.is_adr write, market_cap reconciliation, ADR per-share paths).
     is_adr = _resolve_is_adr(profile, is_adr)
+    # Without a profile, is_adr=False means "not known", not "no ADR".
+    _adr_status_known = profile is not None
 
     # H (codex Loop review): a subset fetch (no 03_company_news) can't run the
     # live ADR detector, leaving profile=None and is_adr=False even for a known
@@ -3318,44 +3516,24 @@ def _main_impl(
                 # codex Loop review R5).
                 from scripts.schemas.adr_profile import load_adr_profile
                 _pp = load_adr_profile(_prior_profile_path, expected_ticker=ticker)
+                _adr_status_known = True
                 if bool(getattr(_pp, "is_adr", False)):
                     is_adr = True
             except (OSError, ValueError, SchemaError):
                 pass
 
-    # Market-cap reconciliation MUST run before Category H. The EPS-consistency
-    # check (H3, validate_eps_consistency) validates P/E × TTM-EPS ≈ price by
-    # reading metrics_snapshot.price_to_earnings_ratio. If reconciliation only
-    # runs in the tail-writes block (below), the check sees the STALE provider
-    # P/E and emits a spurious large-deviation WARNING on exactly the fast-
-    # moving stocks reconciliation targets (SNDK 20260522: 55% vs ~5% after
-    # reconciliation, because the stale cap was ~half the true cap). Reconcile
-    # here so the check validates the corrected P/E; the tail-writes call then
-    # re-runs idempotently (sees "consistent", skips re-propagation). ADRs are
-    # a no-op (_reconcile_market_cap returns None for is_adr), so the ADR path
-    # is unaffected. See tests/test_market_cap_reconcile.py
-    # ::test_eps_consistency_passes_after_market_cap_reconciliation.
+    # Read before the cap is settled, which needs it. Settling changes no input
+    # of it.
+    _basis_check = _snapshot_basis_check(metrics_data, financials_data, _split_record)
+    # Before the EPS checks, which read the snapshot P/E this may rescale
+    # (SNDK 20260522: a stale cap made P/E x EPS miss the price by 55%). When
+    # those checks are skipped it runs at the save instead. Once per run: a
+    # second pass would compare the cap with a share count the first refused.
     if _eps_inputs_ready:
-        _early_mc = _reconcile_market_cap(price_data, financials_data, is_adr=is_adr,
-                                          split_record=_split_record)
-        if _early_mc and _early_mc.get("status") == "skipped":
-            # Persisted so the refusal is visible in 01_price_data; nothing
-            # is overridden or propagated (plan 2026-11-12, ISS-081).
-            price_data["market_cap_reconciliation"] = _early_mc
-            print(f"    market_cap NOT reconciled ({_early_mc['reason']}): "
-                  f"{_early_mc['detail']}", file=sys.stderr)
-        elif _early_mc and _early_mc.get("status") in ("corrected", "filled"):
-            price_data["market_cap_reconciliation"] = _early_mc
-            _propagate_market_cap_to_metrics(metrics_data, _early_mc)
-            _early_div = _early_mc.get("divergence_pct")
-            _early_div_str = f"{_early_div}%" if _early_div is not None else "n/a"
-            print(
-                f"    market_cap reconciled ({_early_mc['status']}): "
-                f"{_early_mc.get('from')} -> {_early_mc['to']:.0f} "
-                f"(divergence {_early_div_str}, "
-                f"price x {_early_mc['shares']:.0f} shares)",
-                file=sys.stderr,
-            )
+        _settle_market_cap(price_data, metrics_data, company_data, financials_data,
+                           is_adr=is_adr, split_record=_split_record,
+                           basis_check=_basis_check,
+                           pre_yahoo_fields=_pre_yahoo_fields)
 
     # ==================================================================
     # Category H: EPS Data Validation (requires financials+metrics+price+company)
@@ -3417,7 +3595,8 @@ def _main_impl(
 
         # H3: EPS consistency checks
         eps_consistency = validate_eps_consistency(
-            metrics_data, financials_data, price_data, profile=profile
+            metrics_data, financials_data, price_data, profile=profile,
+            split_record=_split_record,
         )
         print(f"    EPS consistency: {eps_consistency['status']}", file=sys.stderr)
         for check_name, check_result in eps_consistency["checks"].items():
@@ -3450,22 +3629,25 @@ def _main_impl(
             except Exception as _e:
                 print(f"    ADR auto-detect failed: {_e}", file=sys.stderr)
 
-            # Priority 2: Fallback to metrics/price market_cap (less reliable for ADR)
+            # Priority 2: the settled cap (less reliable for an ADR). It already
+            # tried the metrics snapshot's where usable (_settle_market_cap).
             if not company_mcap:
-                _fallback_mcap = (
-                    (price_data.get("market_cap") if price_data else None)
-                    or (metrics_data.get("market_cap") if metrics_data else None)
-                )
+                _fallback_mcap = price_data.get("market_cap")
                 if _fallback_mcap and _fallback_mcap > 0:
                     company_mcap = _fallback_mcap
                     print(
-                        f"    ADR market_cap fallback: metrics/price "
+                        f"    ADR market_cap fallback: price/metrics "
                         f"${_fallback_mcap/1e9:.1f}B (may be ADR float only)",
                         file=sys.stderr,
                     )
 
+        # Both ADR checks compute in USD by rewriting the rows they are given,
+        # and only the columns they read. On the shared statements that left
+        # the saved rows part USD, part native, all tagged USD (MUFG, MRAAY).
+        # ONE copy for both: the second reads the rows the first converted.
+        _adr_rows = copy.deepcopy(financials_data)
         adr_valuation = compute_adr_valuation_correction(
-            profile, metrics_data, financials_data, price_data,
+            profile, metrics_data, _adr_rows, price_data,
             company_market_cap=company_mcap,
         )
         if is_adr:
@@ -3484,7 +3666,7 @@ def _main_impl(
 
         # H5: ADR EPS ratio check -- ALWAYS called
         adr_eps = compute_adr_eps_check(
-            profile, metrics_data, financials_data, price_data,
+            profile, metrics_data, _adr_rows, price_data,
             company_market_cap=company_mcap,
         )
         if is_adr:
@@ -3517,6 +3699,16 @@ def _main_impl(
             adr_classification["corrected_eps"] = adr_valuation["corrected_ttm_eps"]
         if adr_valuation.get("adr_ratio"):
             adr_classification["adr_ratio"] = adr_valuation["adr_ratio"]
+        # A listed flag is reviewed; an unlisted ADR has only this measurement.
+        # Unarmed at 2:1, extract_fcf and historical_multiples set
+        # per-ordinary-share figures against the ADR price (P/E 20 for 10). A
+        # refused quotient counts too: 10.2 is a 10:1 ADR with an old cap,
+        # 1.2 a 1:1 listing with one. Narrow band: 1.4 can be a 2:1 ADR.
+        _ratio = (adr_valuation.get("adr_ratio")
+                  or adr_valuation.get("refused_adr_ratio") or 1)
+        if (adr_classification.get("classification_source") == "adr_profile_reconciled"
+                and not 0.8 <= _ratio <= 1.25):
+            adr_classification["needs_ratio_correction"] = True
         adr_anchor_path = output_dir / "adr_correction.json"
         write_adr_anchor(adr_classification, adr_anchor_path)
         print(
@@ -3538,11 +3730,7 @@ def _main_impl(
     # ==================================================================
     if _inputs_fetched(category_statuses, "financials", "metrics"):
         print("\n[DETECTION] Growth Stock Mode...", file=sys.stderr)
-        # Reconcile the post-H-block per-field currency mix to all-USD BEFORE
-        # detection — growth-stock-mode reads balance-sheet cash + total_assets,
-        # which the H-block leaves in mixed currency until the save boundary.
-        # See _growth_stock_mode_reconciled (root-cause fix for the MRAAY
-        # cash_ratio=0.011 garbage that was persisted to 00_validation.json).
+        # Reconciles a per-field currency mix BEFORE detection; see its docstring.
         growth_stock_mode = _growth_stock_mode_reconciled(metrics_data, financials_data, ticker=ticker)
         category_statuses["growth_stock_mode"] = growth_stock_mode
         if growth_stock_mode["enabled"]:
@@ -3600,6 +3788,23 @@ def _main_impl(
             category_statuses["financials"] = {
                 **_fin_cat, "status": "PARTIAL",
                 "error_detail": "income statements carry no revenue or net income",
+            }
+
+    # Statements no live filer could still have as its latest (ANT 20261222:
+    # the 2002-2006 rows of an earlier company on the same symbol, PASSED).
+    # Not a freshness rule, see assemble's note on fixed cutoffs. The oldest
+    # genuine latest row in 90 stored runs was 355 days (TSM). Called here
+    # because the EPS block above is skipped when other inputs are missing.
+    _fin_cat = category_statuses.get("financials")
+    if isinstance(_fin_cat, dict) and _fin_cat.get("status") in ("PASSED", "PARTIAL"):
+        _age = validate_financial_freshness(financials_data, system_date)
+        if (_age["days_old"] or 0) > _MAX_STATEMENT_AGE_DAYS:
+            category_statuses["financials"] = {
+                **_fin_cat, "status": "FAILED",
+                "error_detail": (
+                    f"newest income statement is {_age['latest_report_period']}, "
+                    f"{_age['days_old']} days old: not this company's current "
+                    "statements"),
             }
 
     _met_cat = category_statuses.get("metrics")
@@ -3966,48 +4171,13 @@ def _main_impl(
     # empty defaults for skipped categories; writing those would clobber
     # authoritative prior content.
 
-    # 01_price_data.json -- backfill market_cap if missing
+    # 01_price_data.json
     if _should_fetch("01_price_data"):
-        if price_data.get("price") and not price_data.get("market_cap"):
-            if is_adr and company_data.get("market_cap"):
-                price_data["market_cap"] = company_data["market_cap"]
-            elif metrics_data.get("market_cap"):
-                price_data["market_cap"] = metrics_data["market_cap"]
-        # Reconcile market_cap against current price × shares. The provider
-        # field (Yahoo chart meta.marketCap) can be stale for fast-moving
-        # stocks; correct it so downstream valuation multiples aren't silently
-        # computed off a lagged cap (see _reconcile_market_cap docstring).
-        mc_reconciliation = _reconcile_market_cap(price_data, financials_data, is_adr=is_adr,
-                                                  split_record=_split_record)
-        _prior_mc = price_data.get("market_cap_reconciliation")
-        if (mc_reconciliation and mc_reconciliation.get("status") == "consistent"
-                and isinstance(_prior_mc, dict) and _prior_mc.get("status") == "skipped"):
-            # The early check refused a weighted fill before the cap was
-            # backfilled from the metrics snapshot; that cap now checks out,
-            # so the refusal is no longer the final word. An early
-            # correction is kept (this pass then sees it as consistent).
-            price_data.pop("market_cap_reconciliation")
-        if mc_reconciliation and mc_reconciliation.get("status") == "skipped":
-            price_data["market_cap_reconciliation"] = mc_reconciliation
-            print(f"    market_cap NOT reconciled ({mc_reconciliation['reason']}): "
-                  f"{mc_reconciliation['detail']}", file=sys.stderr)
-        elif mc_reconciliation and mc_reconciliation.get("status") in ("corrected", "filled"):
-            price_data["market_cap_reconciliation"] = mc_reconciliation
-            # Push the same correction into metrics_snapshot so its cap-derived
-            # multiples (P/E, P/S, P/B, PEG, EV/EBITDA, EV/Rev, FCF yield) are
-            # not silently computed off the lagged provider cap. Without this,
-            # historical_multiples (current_from_api) + the valuation agent read
-            # stale multiples (MU: P/E 19.4 vs true ~35 after a 44.8% cap fix).
-            _propagate_market_cap_to_metrics(metrics_data, mc_reconciliation)
-            _div = mc_reconciliation.get("divergence_pct")
-            _div_str = f"{_div}%" if _div is not None else "n/a"
-            print(
-                f"    market_cap reconciled ({mc_reconciliation['status']}): "
-                f"{mc_reconciliation.get('from')} -> {mc_reconciliation['to']:.0f} "
-                f"(divergence {_div_str}, "
-                f"price x {mc_reconciliation['shares']:.0f} shares)",
-                file=sys.stderr,
-            )
+        if not _eps_inputs_ready:
+            _settle_market_cap(price_data, metrics_data, company_data, financials_data,
+                               is_adr=is_adr, split_record=_split_record,
+                               basis_check=_basis_check,
+                               pre_yahoo_fields=_pre_yahoo_fields)
         # Fetch equity beta via yfinance (always attempted, independent of fallback)
         beta_info = _fetch_beta(ticker, historical_data)
         price_output = {
@@ -4026,6 +4196,8 @@ def _main_impl(
 
     # 02_financial_data.json
     if _should_fetch("02_financial_data"):
+        _withhold_mismatched_snapshot(metrics_data, _basis_check,
+                                      price_cap=price_data.get("market_cap"))
         financial_output = {
             "metrics_snapshot": metrics_data,
             "income_statements": financials_data.get("income_statements", []),
@@ -4042,9 +4214,8 @@ def _main_impl(
         # still mixed, and the call below performs the authoritative repair.
         if "currency_consistency" in financials_data:
             financial_output["currency_consistency"] = financials_data["currency_consistency"]
-        # Mixed-currency detect + repair at the save boundary (AFTER the H-block
-        # may have converted only the ADR_CORRECT_MONEY_FIELDS set in place). Produces a
-        # clean all-USD statement + repaired marker, or flags unrepairable.
+        # Mixed-currency detect + repair at the save boundary. Produces a clean
+        # all-USD statement + repaired marker, or flags unrepairable.
         _repair_financials_currency_marker(financial_output)
         # P1 (SNDK): flag extreme-QoQ quarters (real cyclical peak vs corrupt)
         # into the file the fundamental agent actually reads, cross-checked
@@ -4060,14 +4231,11 @@ def _main_impl(
         # level normalized one, which is computed at FDS-fetch time and can be
         # stale after fallback) so the detector judges currency basis honestly.
         # On the mixed-currency-unrepairable path gross_profit can be native while
-        # revenue is USD, so skip the margin signal (revenue QoQ stays valid — it
-        # is always in the USD master set).
-        # KNOWN ISSUE (open, 2026-08-14) — disabling the margin signal here is
-        # CORRECT (forcing it on flags every transition as noise), but it leaves
-        # this path with revenue-QoQ as its ONLY signal, so a row whose revenue is
-        # intact while net_income/OCF/capex are FX-divided twice passes clean.
-        # MRAAY 2025-09-30: anomalous_quarters == [] while corrected_pe shipped
-        # ~48% overstated. rules/units.md "KNOWN ISSUE" (dev-repo issue #7).
+        # revenue is USD, so skip the margin signal.
+        # KNOWN ISSUE (open, 2026-08-14) — net_income, OCF and capex are not
+        # inputs of this detector: a row whose revenue is intact while those
+        # are off by the FX rate passes clean (MRAAY 2025-09-30, corrected_pe
+        # ~48% overstated). rules/units.md "KNOWN ISSUE" (dev-repo issue #7).
         _margin_reliable = (
             financial_output.get("currency_consistency", {}).get("status")
             != "mixed_unrepairable"
@@ -4152,6 +4320,23 @@ def _main_impl(
                 output_dir=output_dir, artifact_name="02_financial_data.json",
                 artifact_path="income_statements.0.currency",
             )
+            # Non-USD rows say nothing about estimates another provider sent
+            # (MRAAY: yen rows from FMP, dollar estimates from FDS), and rows
+            # read back from disk do not say who sent them.
+            _est_src, _rows_src = (
+                (category_statuses.get(c) or {}).get("data_source")
+                for c in ("analyst_estimates", "financials"))
+            # yfinance names the category when it filled any one family.
+            if (_rows_src == "yfinance" and _first_income
+                    and _first_income.get("data_source") != "yfinance"):
+                _rows_src = None
+            # Nor do USD rows when a fallback sent the estimates of an ADR, or
+            # of a filer not known to be none: FMP sends the reporting
+            # currency (TSM: TWD).
+            if (analyst_data["statement_currency"] != "USD"
+                    or (_est_src and (is_adr or not _adr_status_known))) and (
+                    not _first_income or _est_src != _rows_src):
+                analyst_data["statement_currency"] = "UNKNOWN"
         save_json(analyst_data, output_dir / "06_analyst_estimates.json")
         print("    06_analyst_estimates.json", file=sys.stderr)
 
@@ -4240,6 +4425,7 @@ def _build_di_wrappers(fmp_api_key: str):
         _fetch_filing_metadata_from_fmp_impl,
         _fetch_filing_date_impl,
         _run_fmp_fallback_impl,
+        fetch_insider_from_fmp,
         fetch_segmented_revenues_from_fmp,
     )
 
@@ -4291,8 +4477,12 @@ def _build_di_wrappers(fmp_api_key: str):
             return None
         return fetch_segmented_revenues_from_fmp(ticker, fmp_api_key=fmp_api_key)
 
+    def fetch_insider(ticker, as_of):
+        return fetch_insider_from_fmp(ticker, as_of=as_of, fmp_api_key=fmp_api_key)
+
     return (fetch_filing_data, run_yfinance_fallback, fetch_fmp_metadata,
-            run_fmp_fallback, fetch_segmented_from_fmp)
+            run_fmp_fallback, fetch_segmented_from_fmp,
+            fetch_insider if fmp_api_key else None)
 
 
 # ---------------------------------------------------------------------------
@@ -4307,7 +4497,8 @@ def main() -> None:
     args = parse_args()
     fmp_api_key = os.environ.get("FMP_API_KEY", "")
     (fetch_filing_data_fn, run_yfinance_fallback_fn, fetch_fmp_metadata_fn,
-     run_fmp_fallback_fn, fetch_segmented_from_fmp_fn) = _build_di_wrappers(fmp_api_key)
+     run_fmp_fallback_fn, fetch_segmented_from_fmp_fn,
+     fetch_insider_from_fmp_fn) = _build_di_wrappers(fmp_api_key)
     exit_code = _main_impl(
         args,
         fetch_filing_data_fn=fetch_filing_data_fn,
@@ -4315,6 +4506,7 @@ def main() -> None:
         fetch_filing_metadata_from_fmp_fn=fetch_fmp_metadata_fn,
         run_fmp_fallback_fn=run_fmp_fallback_fn,
         fetch_segmented_from_fmp_fn=fetch_segmented_from_fmp_fn,
+        fetch_insider_from_fmp_fn=fetch_insider_from_fmp_fn,
     )
     sys.exit(exit_code)
 

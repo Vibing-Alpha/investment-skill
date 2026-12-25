@@ -31,18 +31,19 @@ difference in valuation output.
 ### Cyclical stocks: low trailing P/E trap
 Memory, commodity, and cyclical semiconductor stocks show low trailing P/E
 at cycle peaks. This is NOT cheapness — it is the market pricing in
-earnings mean-reversion. Use normalized/mid-cycle earnings for P/E-based
-fair value, not trailing.
+earnings mean-reversion. At a peak or trough the
+earnings methods, forward P/E included, set no `mid`
+(`prompts/evaluate-valuation.md`, Fair Value Range rule 4); normalized or
+mid-cycle earnings belong in a scenario.
 
 ### Pre-profit companies
-If TTM FCF is negative, reverse DCF cannot run. The valuation agent must
-fall back to P/S, EV/Revenue, and scenario-based valuation without DCF
-cross-check.
+If TTM FCF is negative, reverse DCF cannot run, and nothing else changes: the
+methods that set `mid` follow TTM net income, not FCF.
 
 ### GAAP vs non-GAAP EPS divergence
 Companies with large amortization (e.g., AMD post-Xilinx) show GAAP EPS
-far below non-GAAP. If GAAP/non-GAAP ratio is <0.7, flag it and prefer
-forward non-GAAP estimates for P/E context.
+far below non-GAAP. If the GAAP/non-GAAP ratio of the same four quarters is
+<0.7, flag it; trailing P/E then sets no `mid`, and forward P/E still can.
 
 ### Valuation producer fail-close — expected, not a retryable crash
 `historical_multiples` and `extract_fcf` legitimately emit `status: error` for
@@ -67,27 +68,28 @@ on invalid/null FCF. The fail-close classes:
   not fix this.
 
 Action: emit the skipped `reverse_dcf` stub exactly as `prompts/evaluate-valuation.md`
-specifies (its `reason` rule: the joined `errors` when `status == "error"`,
-otherwise `fcf_selection_reason`) — do NOT
+specifies (its `reason` rule: `quote_not_usd` for a quote in another currency, the joined
+`errors` when `status == "error"`, otherwise `fcf_selection_reason`) — do NOT
 fabricate a successful DCF or hand-build the producer artifact. With DCF /
 2Y-self-history unavailable, fall back to peers + reconciled `metrics_snapshot` +
 forward consensus + scenario — these usually still yield a per-share fair value,
 so ER stays computable. The synthesis agent emits `expected_return: null` ONLY
-when NO absolute per-share lens survives (all scenario targets null — the
-un-anchorable cohort), never merely because DCF/history is unavailable; CE follows
+when a scenario target is null or skipped (all of them in the un-anchorable
+cohort), never merely because DCF/history is unavailable; CE follows
 mechanically downstream (no agent fabricates a number; valuation itself does not
 emit ER/CE). For an ADR, resolve value via the home-line ticker's dimensionless
-multiples × FX × ADR-ratio — never the yfinance `metrics_snapshot` market_cap alone.
+multiples × FX × ADR-ratio — never the yfinance `metrics_snapshot` market_cap alone; such a
+value serves a scenario and sets no `mid`.
 
 ### Peer-set hygiene
 `prompts/evaluate-valuation.md` carries the peer-multiple rules (USD-only
 `medians`, the `n == 1` "not a peer anchor — omit or cite single-source at lower
 confidence" rule, cross-market accounting-basis caveat), and `scripts/peers.py`
 already drops tickers it can't quote (delisted → silently absent, logged in
-`errors`). The one trap NOT in those rules: **exclude the company's own supplier
-or customer from the peer median** — a supplier carrying a much higher gross
-margin drags the median up and makes the target look falsely cheap. Verify the
-surviving peer count is still meaningful (n ≥ 3) after exclusions.
+`errors`). Rule 2 of Fair Value Range also refuses a median with the company's
+own supplier or customer: a supplier carrying a much higher gross margin drags
+the median up and makes the target look falsely cheap. A median recomputed
+without it serves scenarios only, and needs n ≥ 3.
 
 ## Technical Analysis
 
@@ -129,5 +131,5 @@ since_date window on each reuse and miss material news.
 ### Anchor extracted ONCE before mutation
 `read_prior_events_run_date` must be called BEFORE
 `rewrite_stale_date_fields` or any other mutation of the prior events
-doc. Step 2 stores the anchor; Step 4 threads it through verbatim.
-Re-deriving in Step 4 would fail on chained reuses.
+doc. Step 2 stores the anchor; Step 3 threads it through verbatim.
+Re-deriving in Step 3 would fail on chained reuses.

@@ -2,12 +2,14 @@
 
 CLI: python3 -m scripts.delta.portfolio_classify --ticker TICKER [--reports-root PATH]
 
-States (as consumed by the portfolio SKILL batch prompt):
+States (as consumed by scripts.portfolio_step and the portfolio SKILL Step 3):
 - fresh        — last full-tier BQ <14 ET days AND a thesis within last 7 ET days
-- stale_bq     — ≥14 ET days since last completed full-tier BQ run, OR no valid BQ
-                 while thesis exists (orphan thesis; treat as "run BQ cascade"),
-                 OR the BQ's own run lost important data (`bq_degradation_state`)
-- stale_thesis — BQ fresh (<14 days) but >7 ET days since last completed thesis
+- stale_bq     — a thesis exists, and the last completed full-tier BQ run is ≥14 ET
+                 days old or there is no valid one (treat as "run BQ cascade"),
+                 OR, with or without a thesis, the BQ's own run lost important
+                 data (`bq_degradation_state`)
+- stale_thesis — BQ fresh (<14 days) but >7 ET days since last completed thesis,
+                 OR the BQ the thesis was built from is degraded, gone or replaced
 - bq_only      — has BQ run but no thesis run at all
 - none         — no reports for this ticker
 
@@ -159,7 +161,7 @@ def bq_degradation_state(bq_dir, *, validation_may_be_stale=False):
     # overwritten it. `allocate-bq-run` reuses today's directory, and
     # `scripts/fetch.py` rewrites `00_validation.json` on EVERY fetch
     # including subsets (fetch.py:3302), during the probe step that runs
-    # BEFORE the tier decision (score-business/SKILL.md:159 then :177). So in
+    # BEFORE the tier decision (`probe`, then `tier`, in scripts/score_business/step.py). So in
     # today's directory that file describes this run's probe, not the artifact
     # sitting beside it — reading it would let a recovered probe declare a
     # gutted morning artifact clean.
@@ -238,13 +240,11 @@ def thesis_orphaned(run_dir) -> bool:
     overwrote the BQ (and its 00_validation.json) the thesis was built
     from, so the thesis's source state is unrecoverable from disk.
 
-    ONE implementation, two callers: classify()'s same-dir lineage branch,
-    and the `--thesis-orphaned` CLI the /portfolio skip-stale path uses to
-    decide whether a same-dir thesis needs a `thesis_source_degraded:
-    unreadable` note (twenty-third round — the classifier detected the
-    orphan and answered stale_thesis, but after `[s]` the skill delivered
-    the clean overwritten BQ beside the contaminated thesis with no gate
-    input, and the overwritten validation can no longer testify). A no_op
+    ONE implementation for classify(), `_source_degraded` in
+    scripts/portfolio_step.py and the `--thesis-orphaned` CLI flag. Pass
+    the thesis's own directory, also when the newest BQ is in a later one.
+    `_source_degraded` answers "unreadable" for an orphan: the
+    overwritten validation cannot say what the thesis's source lost. A no_op
     re-run does not orphan (summary regeneration only); missing/legacy
     timestamps answer False — the age rules own those."""
     rm_pair = RunMeta.load_or_none(Path(run_dir) / "run_meta.json")
@@ -360,7 +360,7 @@ def classify(ticker: str, reports_root: Optional[Path] = None) -> str:
         return STATE_NONE
     # Checked BEFORE the bq_only return: a degraded BQ needs re-running whether
     # or not a thesis exists on top of it, and bq_only is excluded from the
-    # portfolio refresh plan (SKILL.md:278) — so a degraded watchlist candidate
+    # portfolio refresh plan (portfolio SKILL Step 3) — so a degraded watchlist candidate
     # would be blocked from entry with no in-band way to clear the block.
     #
     # `is not False`, NOT truthiness: the helper's third state, None, means the
@@ -407,21 +407,12 @@ def classify(ticker: str, reports_root: Optional[Path] = None) -> str:
             and bq_degradation_state(thesis_dir) is not False):
         return STATE_STALE_THESIS
 
-    # Same-dir lineage (seventeenth round) — the adjacency check's blind
-    # spot: a same-day RE-SCORE overwrites bq_analysis.json in place while
-    # run_meta keeps the thesis section, so the artifact beside the thesis
-    # is no longer the one it was built from (the recovery-day flow:
-    # degraded morning BQ grows a thesis, the stale_bq routing re-scores
-    # the BQ in today's dir). Ordering testifies instead: a thesis
-    # COMPLETED BEFORE the current BQ artifact's completion was built from
-    # a replaced BQ. Scoped to recomputing tiers — a no_op regenerates the
-    # summary without touching the dims, so it does not orphan the thesis —
-    # and to present timestamps; legacy/fixture run_metas with empty
-    # completed_at fall through to the age rules. 0 of 42 stored run_metas
-    # carry the inverted ordering.
-    if thesis_dir is not None and bq_dir is not None and thesis_dir == bq_dir:
-        if thesis_orphaned(bq_dir):
-            return STATE_STALE_THESIS
+    # A re-score overwrites bq_analysis.json in place and run_meta keeps the
+    # thesis section, so the artifact beside the thesis can be a clean BQ it
+    # was not built from. The order of completion shows that, in the thesis's
+    # own directory, whether or not a newer directory holds the newest BQ.
+    if thesis_orphaned(thesis_dir):
+        return STATE_STALE_THESIS
 
     # Thesis: days since last completed thesis run. Guard malformed
     # `et_trading_day` with fail-closed stale_thesis rather than let
@@ -455,7 +446,7 @@ def _cli():
         "--thesis-orphaned", metavar="RUN_DIR",
         help="Print {orphaned: bool} — whether the run dir's thesis was "
              "completed BEFORE its current (re-scored) BQ artifact. The "
-             "/portfolio skip-stale path uses this for same-dir pairs, where "
+             "/portfolio skip-stale path uses this for the thesis's directory, where "
              "the overwritten validation can no longer testify.",
     )
     group.add_argument(

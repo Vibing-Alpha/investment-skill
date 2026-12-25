@@ -1,36 +1,22 @@
 ---
 name: track-record
 description: |
-  Capture the broker facts that expire at IBKR and the contemporaneous investment
-  intent nothing else can reconstruct — archive trades/orders/performance/positions
-  before they roll off the broker's retention window, tag a group of orders with
-  the one-line thesis behind them, and render a short quarterly summary of what
-  happened (never why it was good or bad, never a recommendation). Use this
-  whenever the user wants to log the reasoning behind a trade they just placed,
-  group recent fills into a thesis, correct a mis-tagged journal entry, capture
-  broker history before it expires, or run the quarterly track-record report.
+  Archive Interactive Brokers trades, orders, performance and positions before
+  they expire at the broker, tag a group of orders with the user's one-line
+  thesis, and render a short quarterly summary of what happened. Use this when
+  the user wants to log the reasoning behind a trade they placed, group fills
+  into a thesis, correct a mis-tagged entry, capture broker history, or run the
+  quarterly report.
   Trigger phrases: "track record", "打标", "季度复盘", "tag this thesis",
   "log this trade", "tag these orders", "record my prediction", "capture my
   trades", "archive my broker history", "quarterly summary", "track-record
   report", "what orders are unlinked".
-  SCOPE: Interactive Brokers only, via the IBKR MCP server. Needs a
-  harness that can call the five tools and put a tool result on disk
-  unmodified; it no longer depends on one harness's persist-to-file
-  behaviour, because the steady-state pull is ~61KB. Codex, Cursor and
-  OpenCode are expected to work and are UNTESTED — say which harness
-  you are on when you report a capture. Reads five tools read-only
-  (get_account_trades, get_account_orders, get_pa_performance_all_periods,
-  get_account_positions, get_account_balances) — it never places, amends or
-  cancels an order. No other broker is supported: the frozen decisions this
-  skill compiles against (D1-D6) are IBKR's response contract, not a generic
-  one. Requires the IBKR MCP server to be connected; the frozen
-  schema decisions it compiles against ship alongside at
-  references/ibkr-freeze.md.
-  NOT for buy/sell/hold recommendations, sizing or order generation (use portfolio).
-  NOT for scoring a business or building an investment thesis on valuation/
-  technicals/catalysts (use score-business / investment-thesis) — the "thesis"
-  this skill records is the user's own one-line intent for a trade group, never a
-  generated analysis.
+  Requires the IBKR MCP server; read-only — it never places, amends or cancels
+  an order. No other broker is supported.
+  NOT for buy/sell/hold recommendations, sizing or order generation (use
+  portfolio).
+  NOT for scoring a business or writing an analysis-based thesis (use
+  score-business / investment-thesis).
 user_invocable: true
 ---
 
@@ -99,11 +85,10 @@ done
 case "${STOCK_V7_HOME:-}" in /*) [ -z "$ROOT" ] && ROOT="$STOCK_V7_HOME";; esac   # env override seam — ABSOLUTE only (relative/~ is ignored, mirroring resolve_root's fail-closed; nothing can set it persistently in Cowork)
 if [ -z "$ROOT" ]; then
   # Cowork (ephemeral cwd): glob the clone under USER mounts only (exclude outputs/uploads + dot-folders),
-  # verify the composite repo marker (a stray dir merely NAMED stock-v7 must not count — round-11),
+  # verify the composite repo marker (a stray dir merely NAMED stock-v7 must not count),
   # then realpath-dedup (symlinked mounts → same real dir must NOT count as multiple roots).
   # TWO layouts, because a mount is whatever HOST FOLDER the user picked: the repo may be the mount
-  # ITSELF (they picked the clone: /sessions/<id>/mnt/stock-v7 — field report 2026-09-07, which the
-  # one-depth glob missed and cost every skill its root) or a child of it (they picked the parent:
+  # ITSELF (they picked the clone: /sessions/<id>/mnt/stock-v7) or a child of it (they picked the parent:
   # /sessions/<id>/mnt/<sel>/stock-v7). At mount depth the NAME is not required — it is the user's
   # folder name, not ours (a clone of the published `investment-skill` repo is not called stock-v7);
   # the composite marker is the identity check, and it is what makes dropping the name safe.
@@ -127,7 +112,7 @@ fi
 cd "$ROOT" 2>/dev/null || { echo "stock-v7: run the setup skill first" >&2; exit 1; }
 printf 'STOCK_V7_ROOT=%s\n' "$PWD"   # Step 0 EMITS the resolved abs root (post-cd $PWD) for the agent to capture
 PYBIN="$PWD/.venv/bin/python"; [ -x "$PYBIN" ] || PYBIN="$PWD/.venv/Scripts/python.exe"; [ -x "$PYBIN" ] || PYBIN=python3
-"$PYBIN" -m scripts.version_skew --expected-min "1.26.0" || true   # skew WARNING only (installed plugin vs clone) — never gates; placeholder baked to the release VERSION by the publish-time sync. Run this line VERBATIM — never substitute a version for the placeholder: unsubstituted it exits 0 silently, a guessed one prints a real-looking skew WARNING built from nothing, and the clone's OWN VERSION is the worst of the three — it compares equal by construction, so it exits 0 with no output and reads exactly like a clean check (feedback 2026-09-01)
+"$PYBIN" -m scripts.version_skew --expected-min "1.27.0" || true   # skew WARNING only (installed plugin vs clone) — never gates; placeholder baked to the release VERSION by the publish-time sync. Run this line VERBATIM — never substitute a version for the placeholder: unsubstituted it exits 0 silently, a guessed one prints a real-looking skew WARNING built from nothing, and the clone's OWN VERSION is the worst of the three — it compares equal by construction, so it exits 0 with no output and reads exactly like a clean check
 ```
 
 Every Bash block below that touches the repo starts with a gated `cd "<captured-abs-ROOT>" || exit` for the same

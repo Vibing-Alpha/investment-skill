@@ -80,7 +80,8 @@ memory. Two rules close that hole:
    `[WebSearch: <outlet>, <url>, accessed <YYYY-MM-DD>]` — the url is the
    actual page consulted (http/https, no whitespace; percent-encode any
    comma in it; publication vintage goes inside the outlet slot, no
-   comma), the access date is the run date. Multiple sources → multiple
+   comma), the access date is the run date (an item kept unchecked
+   from a prior run keeps its old one). Multiple sources → multiple
    tags. Enforcement is deterministic: fresh-run artifacts carry the root
    marker `_websearch_binding_version: 1` (stamped by `scripts/assemble.py`
    full-tier, `scripts.thesis.stamp_thesis_meta` / `stamp_events_meta`,
@@ -92,9 +93,10 @@ memory. Two rules close that hole:
    current external info (score-forward, score-industry, evaluate-events,
    research-industry) must execute ONE real WebSearch tool call before
    any analysis content. Host lacks the tool / call errors → report
-   exactly `cannot complete: host lacks WebSearch` and STOP — never fall
-   back to model memory, never emit a `[WebSearch: ...]` tag without a
-   real search result behind it.
+   exactly `cannot complete: host lacks WebSearch` and STOP (a spent search
+   budget has its own message, `cannot complete: WebSearch budget used up`,
+   in the prompts that name it) — never fall back to model memory, never
+   emit a `[WebSearch: ...]` tag without a real search result behind it.
 
 ## Exemption: `run_meta.json`
 

@@ -20,6 +20,8 @@ and falsifiable invalidation criteria.
 - `valuation.json` — Fair value estimates, scenario analysis (bull/base/bear targets), convergence assessment
 - `technical.json` — Trend, momentum, volume profile, support/resistance, entry levels
 - `events.json` — Catalyst calendar, macro environment, event-driven signals
+- `01_price_data.json`, `indicators.json` and the prior `investment_thesis.json`, when
+  given: daily bars, `splits` and `input_completeness` for the Prior conditions rule
 - `strategy.yaml` — user strategy file; consume ONLY its `mandate` block here
   (`style` / `style_notes` / `edge` — the Step 3 lens) plus top-level
   `output_language` (for the human summary, per the Output section). The
@@ -70,9 +72,12 @@ around that signal, then cross-validate with the others.
 Examine each upstream output and classify its signal strength:
 
 **Valuation signal** — Is there a meaningful margin of safety or overvaluation?
-- Extreme: margin of safety > 25-30% OR overvaluation > 30% above fair value
-- Moderate: 10-25% margin of safety or overvaluation
-- Weak: price near fair value, scenarios widely dispersed, low convergence
+Read `convergence.margin_of_safety_pct` and `convergence.target_vs_price_pct` from
+`valuation.json` as they are, before you adjust any probability.
+- Extreme: both lie more than 30% from the price, on the same side.
+- Otherwise the one nearer to zero sets the grade: moderate from 10%, weak below
+  10%. Weak too when the two lie on opposite sides of the price or either is null.
+- `mid_basis: "scenarios"` is one estimate, not two: moderate at most.
 
 **Technical signal** — Is price action confirming or denying a directional thesis?
 - Extreme: strong trend + volume confirmation, or clear breakdown with volume
@@ -83,6 +88,8 @@ Examine each upstream output and classify its signal strength:
 - Extreme: major catalyst within 2 weeks (earnings, FDA decision, M&A ruling)
 - Moderate: catalyst within 1-2 months, or multiple smaller catalysts clustering
 - Weak: no near-term catalysts, stable macro environment
+- `net_macro_bias: unknown` and `recent_changes: null` mean not searched or
+  not answered, never stable or unchanged: name the gap
 
 Determine the dominant signal:
 - One extreme signal → that signal leads the thesis
@@ -177,8 +184,8 @@ ER is a 12-month return (valuation's scenario targets are 12-month targets).
 Adjust scenario probabilities if events or technicals shift the distribution
 (e.g., imminent positive catalyst increases bull probability). A gap between
 this target and valuation's `mid` reported in `divergence_note` goes into
-`conflicts_resolved`. If you changed the probabilities, check your own target
-against `mid` the same way (on opposite sides of the current price, or more
+`conflicts_resolved`. If you changed the probabilities and `mid_basis` is
+`"methods"`, check your own target against `mid` the same way (on opposite sides of the current price, or more
 than 10% of `mid` apart) and record such a gap there too.
 
 **Max Downside** — **unit: percent** (always negative):
@@ -191,9 +198,11 @@ Example: bear_target $78, price $100 → ratio = -0.22 → max_downside = -22.0
 
 Use the lowest of the valuation.json bear target and the qualifying technical
 supports below it. A support qualifies only if it is in `structure.support_levels`
-with strength `strong` or `moderate` and is not the 52-week range (that list
-holds only structural levels — swing lows, gap edges, breakout levels — and the
-52-week range; moving averages and ATR stops are in `dynamic_levels`). Name the level used in `max_downside_source`. When no candidate
+with strength `strong` or `moderate`; moving averages and ATR stops are in
+`dynamic_levels` and do not qualify. The 52-week low (`week_52_low`) qualifies on
+the same terms, and only when its entry gives a `daily_swing_low_date`: without one
+it is the edge of a range, not a confirmed swing low. The 52-week high never
+qualifies. Name the level used in `max_downside_source`. When no candidate
 is below the current price (a null bear target or one at or above the price,
 and no qualifying support below it), use the 52-week low and say so; if that
 is not below the price either, stop and report it — max_downside must be
@@ -224,10 +233,10 @@ typed loader REQUIRES a source for each non-null value on
 binding-marked artifacts).
 
 **When ER / CE are NOT computable — emit `null`, never a placeholder.**
-If `valuation.json` has no per-share fair value (all scenario targets `null` —
+If any scenario target in `valuation.json` is `null` or skipped (all of them for
 the un-anchorable cohort: ADR-ratio-unknown ADRs like TTDKY/MRAAY/ASX, or every
 absolute lens fail-closed), then `(prob_weighted_target / price - 1) * 100` cannot be
-evaluated. In that case emit `expected_return: null` and explain the
+evaluated. Do not move a missing scenario's probability to the others. In that case emit `expected_return: null` and explain the
 not-computable state in `thesis.conviction_reasoning`. Do NOT fabricate a `0.0`
 (or any) placeholder — unknown rendered as zero is a producer-consumer violation
 (.claude/rules/producer-consumer.md #4) and the portfolio_log review consumer already
@@ -235,8 +244,7 @@ renders `null` ER/CE as "—". (`capital_efficiency` is computed downstream and
 becomes null automatically when ER is null — you do not emit it.)
 `max_downside` is ALWAYS required and must be a number (the schema rejects a
 null `max_downside`): when the valuation bear target is null, the rule above
-applies to the qualifying supports alone. A not-computable valuation
-caps conviction (typically `low`) — say so.
+applies to the qualifying supports alone.
 
 ### Step 5. Form Thesis with Conditions
 
@@ -246,18 +254,36 @@ immediately understand the investment case. It should answer:
 - What is the dominant signal driving this view?
 - What is the conviction level and why?
 
+`conviction` is how certain you are of the thesis as stated, whichever way it
+points. It is not how attractive the stock is, and a negative expected return
+does not lower it. In `conviction_reasoning`, say which way the thesis points.
+- `high`: `low` does not apply, the signals agree or the mandate lens expects
+  their combination, and the figures the statement rests on are fresh
+- `medium`: neither `high` nor `low` applies
+- `low`: an open conflict, a stale figure or a data gap could reverse the
+  statement, a figure it rests on is missing, or `expected_return` is null
+
 Then specify two sets of conditions:
 
 **entry_attractive_if** — Concrete conditions under which this becomes
 (more) attractive. These should be actionable and monitorable.
 - Good: "RSI drops below 30 while BQ remains above 7.0"
-- Good: "Stock pulls back to $150 support level (15% margin of safety)"
+- Good: "Stock pulls back to the $136 support level (15% margin of safety on a `mid` of $156.8)"
 - Bad: "If the market improves" (vague, unmonitorable)
+- The entry price for an X% margin of safety is `mid / (1 + X/100)`, the same
+  denominator as `margin_of_safety_pct`. When `mid` is null, leave the value
+  entry out and keep the technical or event entries.
+- When a value entry lies below a downside price level in `thesis_invalid_if`, the price
+  breaks the thesis before it reaches the entry: write that entry as "after a
+  new thesis run".
 - A condition built on a moving-average reclaim uses /portfolio's
   observable definitions, since that is where it is acted on: "held" means 2
   consecutive completed sessions above the level, and a higher low or fading
   distribution is not machine-observable, so name it as a confirming
-  condition, never as one that completes the setup.
+  condition, never as one that completes the setup. Two confirming facts set by
+  the same session (a reclaim and a MACD turn on one bar) are one piece of
+  evidence. A breakout condition asks for `volume_ratio_vs_ma20` >= 1.5 on the
+  breakout session itself.
 
 **thesis_invalid_if** — Specific, measurable conditions that would break the
 thesis entirely. This is as important as the thesis itself — it makes the
@@ -267,7 +293,35 @@ thesis falsifiable and prevents anchoring bias.
 - Bad: "If fundamentals deteriorate" (unfalsifiable)
 
 Each invalidation condition should be tied to a data point the user can
-actually monitor.
+actually monitor. A threshold on a figure that moves every quarter (backlog,
+cash, headcount) states today's value and stands far enough from it that an
+ordinary quarter does not cross it.
+
+Start a condition that would turn a cautious thesis positive with `Upside: `.
+Readers take every other condition as a break of the case for owning the stock.
+
+**Prior conditions.** With a prior `investment_thesis.json` among your inputs, first
+put `Upside: ` on each prior invalidation condition that would turn a cautious thesis
+positive: older files lack it. Count only bars of completed sessions: none after
+`input_completeness.indicator_history_through` of `indicators.json`, and none at
+all when it is null. In section 5 of `thesis_summary.md`, give one line to each
+prior condition that fired since, changed (say why) or cannot be checked, and count
+the rest as not fired. "Not fired" needs evidence for every session since the prior thesis.
+A price level, per-share figure or share count cannot be checked, and is reset from
+today's data, unless `splits` in `01_price_data.json` reaches back to the prior
+thesis, or to the start date of a condition still unchecked (`rows` not null,
+`covered_from` not later) and shows no split from that day on.
+In `conviction_reasoning` too, because `/portfolio` does not read the summary, say
+which invalidation conditions without `Upside: ` fired and which cannot be checked,
+the latter with their definition and the date the check must start. Of those the
+prior thesis named there, repeat a break while the latest price or report still meets it; check an unchecked
+one again from its date, and repeat it until it can be checked or a split ends it.
+
+Then carry over, with its definition (indicator, level, number of sessions), each
+prior condition that still applies. Replace an invalidation condition that has
+fired with one from today's facts. Recompute an entry price set by a margin of
+safety from today's `mid`. Keep any other price level only when the next
+paragraph allows it today; otherwise reset it from today's structure.
 
 **A FIXED price level in an invalidation condition must be a STRUCTURAL
 level, never a rolling one.** Take it from `technical.json`
@@ -350,26 +404,28 @@ drift. Therefore:
 - BOTH keys MUST be non-empty lists of specific, measurable conditions.
   An empty list is not acceptable — a thesis without falsification criteria
   violates the anti-hallucination rule (thesis must be testable).
-- If a thesis is "hold / no action", still supply at least one
-  `thesis_invalid_if` condition that would change the stance — e.g.
-  "Earnings beat by >15% AND gross margin expands ≥200bp" (would flip to buy).
+- Always supply at least one `thesis_invalid_if` entry without `Upside: `,
+  because only those can fire as a break of the case. A "hold / no action"
+  thesis may add one that would improve the stance — e.g.
+  "Upside: earnings beat by >15% AND gross margin expands ≥200bp".
 
 Field notes:
-- `expected_return`: **percent** (e.g. 18.5 means +18.5%), positive means upside. Source: `[Calc: (prob_weighted_target / price - 1) * 100]`. NEVER emit as ratio (0.185). Emit `null` when not computable (no per-share fair value — see the not-computable rule above); never a 0.0 placeholder.
+- `expected_return`: **percent** (e.g. 18.5 means +18.5%), positive means upside. Source: `[Calc: (prob_weighted_target / price - 1) * 100]`. NEVER emit as ratio (0.185). Emit `null` when not computable (a scenario target is null — see the not-computable rule above); never a 0.0 placeholder.
 - `max_downside`: **percent**, always negative (e.g. -22.0). Source: `[Calc: (floor / price - 1) * 100]`, naming the floor chosen by the Step 4 rule (bear target, qualifying support, or the 52-week-low fallback, said as such).
 - `capital_efficiency`: **do NOT emit** — computed downstream by the orchestrator (`scripts.thesis.compute_thesis_ce`, SKILL.md Step 6.3) by the Step 4 formula, and set null automatically when ER is null. Any value you write is overwritten.
-- `conflicts_resolved`: empty array if no conflicts — but conflicts are common; an empty
-  array with three upstream inputs should make you double-check
+- `conflicts_resolved`: empty array if no conflicts; with all three upstream
+  inputs present, double-check an empty array for a missed conflict
 
 ### DL3c currency_conversion lineage (preserve from bq_analysis)
 
 The DL3c chain has three modes, distinguished by `bq_analysis.json`'s root fields.
 When `bq_analysis.json` has no `_dl3c_version`, use `post_dl3c_usd_native` only
 if this run's `data/fcf_inputs.json` and `data/historical_multiples.json` both
-carry `_dl3c_version: 1` and neither has `status: "error"`, `fx_failure_reason`
-or `currency_conversion`; otherwise `legacy_pre_dl3c`. Emit what the table gives
-for the resulting mode; copy a `currency_conversion` only from
-`bq_analysis.json`.
+carry `_dl3c_version: 1` and neither has `fx_failure_reason`,
+`currency_conversion` or an error text about the statement currency; otherwise
+`legacy_pre_dl3c`. Any other `status: "error"` (quarters that do not line up)
+says nothing about the currency. Emit what the table gives for the resulting
+mode; copy a `currency_conversion` only from `bq_analysis.json`.
 
 | bq_analysis state | DL3c mode | What to emit on investment_thesis.json |
 |---|---|---|
@@ -392,10 +448,11 @@ aggregation.
   movement can compress or expand reported per-share metrics independent
   of fundamentals."
 
-**Mode `post_dl3c_usd_native`** (the common case for US-listed companies with
-USD-reporting statements): emit `_dl3c_version: 1` so the dispatch resolves
-correctly, but no `currency_conversion` field and no FX caveats — the
-underlying numbers are natively USD.
+**Mode `post_dl3c_usd_native`** (the common case: no cert): emit
+`_dl3c_version: 1` so the dispatch resolves correctly, but no
+`currency_conversion` field and no FX caveats. The mode says what the artifact
+carries, not the currency of the statements: that is `currency` on the rows of
+`02_financial_data.json`.
 
 **Mode `legacy_pre_dl3c`** (historical artifacts before the DL3c migration):
 emit neither field. The schema accepts this form for backward compatibility.
@@ -410,9 +467,12 @@ Structure:
 
 1. **Verdict line**: TICKER | BQ X.X | Conviction: high/medium/low | One-line thesis
 2. **Signal dashboard**: Dominant signal, alignment, ER / max downside / CE
-3. **Investment case**: Why this is (or is not) attractive now — 2-3 bullets with evidence
+3. **Investment case**: Why this is (or is not) attractive now — 2-3 bullets with evidence.
+   When `mid_basis` is `"scenarios"`, say that no multiple gave a value: the
+   margin of safety restates valuation's scenario target, before any change of yours.
 4. **Key risks and invalidation**: Top risks (events `undated_watch_items` included; a reused events.json without that field never looked for them — say so) + specific conditions that break the thesis
-5. **Entry conditions and technical levels**: When to act, key price levels
+5. **Entry conditions and technical levels**: When to act, key price levels, and the
+   prior-condition lines of Step 5 when a prior thesis was given
 6. **Bottom line**: One paragraph — the synthesis a portfolio manager needs to decide
    whether to spend more time on this name
 
@@ -434,7 +494,8 @@ but do not need full source tags — those are in the JSON.
   and check each member; if any member fails, name the exception instead of
   universalizing
 - The user mandate is a LENS, not a FILTER — adjust weighting, never suppress evidence
-- All scenario targets and probabilities must come from valuation.json, not invented
+- All scenario targets, and the probabilities you start from in Step 4, must come
+  from valuation.json, not invented
 - thesis_invalid_if conditions must be specific and measurable — no "if things get worse"
 - a FIXED price level in thesis_invalid_if comes from `structure.support_levels` /
   `resistance_levels` or a valuation target — never a frozen `atr.*` / `bollinger.*`

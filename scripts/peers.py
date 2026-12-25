@@ -8,10 +8,12 @@ Same data source (yfinance) ensures consistent accounting basis across peers.
 
 import json
 import math
+import re
 import sys
-from typing import Dict, Final, List
+from typing import Dict, Final, List, Optional
 
 from scripts.sources.common import normalize_currency
+from scripts.sources.yahoo_finance import _yahoo_ticker
 from scripts.sources.yfinance_guard import YfRateLimitError, yfinance_call
 
 # DL3b §3.1: producer USD-uniformity certificate.
@@ -27,6 +29,14 @@ from scripts.sources.yfinance_guard import YfRateLimitError, yfinance_call
 # v6/v7's earlier `_MEDIANS_BASE_CCY` naming-workaround was reverted in
 # Cycle 2 — naming-as-suppression is an anti-pattern.
 _MEDIANS_BASE_CURRENCY: Final[str] = "USD"  # fail-open-ok: dl3b-base-currency-constant
+
+
+def _has_consensus(info: Dict) -> bool:
+    """At least two analysts. Yahoo keeps a stale or lone forward EPS on a
+    second share class (2026-12-24: LEN-B 16.2, no analyst count, LEN 5.69 with
+    15; HEI-A 4.31 with 1, HEI 8.32 with 20). No count is no consensus."""
+    n = info.get("numberOfAnalystOpinions")
+    return isinstance(n, int) and not isinstance(n, bool) and n >= 2
 
 
 def _try_fetch(ticker: str, field_map: Dict, yf) -> tuple:
@@ -85,6 +95,8 @@ def _try_fetch(ticker: str, field_map: Dict, yf) -> tuple:
                 multiples.pop(name, None)
         if len(multiples) < 2:
             return {}, {}
+        if not _has_consensus(info):
+            multiples.pop("forward_pe", None)
         return multiples, info
     except YfRateLimitError:
         raise  # not "absent on this exchange" -- the caller must not probe suffixes
@@ -218,11 +230,26 @@ def _ps_to_ev_revenue(peers: Dict, raw: Dict) -> tuple:
     return {t: round(r, 2) for t, r in exact.items()}, outliers
 
 
-def fetch_peer_multiples(tickers: List[str]) -> Dict:
+
+def _subject_forward_eps(info: Dict) -> Optional[float]:
+    """The analysed company's forward EPS from the source of the peers'
+    forward P/E, so both sides of the comparison share one consensus. None
+    unless it is a finite consensus on a USD quote (the run-day price is USD)."""
+    eps = info.get("forwardEps")
+    if (isinstance(eps, bool) or not isinstance(eps, (int, float))
+            or not math.isfinite(eps) or not _has_consensus(info)
+            or normalize_currency(info.get("currency")) != _MEDIANS_BASE_CURRENCY):
+        return None
+    return eps
+
+
+def fetch_peer_multiples(tickers: List[str], subject: Optional[str] = None) -> Dict:
     """Fetch valuation multiples for a list of peer tickers.
 
     Args:
         tickers: List of ticker symbols (e.g., ["NVDA", "INTC", "AVGO"]).
+        subject: The analysed company. Only its forward EPS is recorded; it
+            enters no peer record and no median.
 
     Returns: Dict with per-ticker multiples, median, and metadata.
     """
@@ -231,6 +258,17 @@ def fetch_peer_multiples(tickers: List[str]) -> Dict:
     except ImportError:
         return {"error": "yfinance not installed", "peers": {}}
 
+    if subject:
+        own = _yahoo_ticker(subject.upper())
+        tickers = [t for t in tickers if _yahoo_ticker(t.upper()) != own]
+    # Yahoo spells a US share class BRK-B; any other suffix (.L, .T) is an
+    # exchange and stays. Tickers with one Yahoo symbol are one peer, under the
+    # first form requested: twice in a median it would be two companies.
+    requests: Dict = {}
+    for t in tickers:
+        symbol = _yahoo_ticker(t) if re.search(r"\.[ABC]$", t, re.I) else t
+        requests.setdefault(symbol.upper(), (t, symbol))
+    tickers = [t for t, _ in requests.values()]
     if not tickers:
         return {"error": "No tickers provided", "peers": {}}
 
@@ -251,11 +289,30 @@ def fetch_peer_multiples(tickers: List[str]) -> Dict:
     peers = {}
     errors = []
 
+    # Company name -> its ticker, over the subject and the USD peers. Two share
+    # classes are one company (GOOGL beside GOOG made two competitors three): the
+    # subject stays, else the class with a forward P/E, else the first requested.
+    companies: Dict = {}
+    subject_forward_eps = None
+    if subject:
+        try:
+            info = yfinance_call(lambda: yf.Ticker(_yahoo_ticker(subject)).info) or {}
+            companies[info.get("longName")] = subject
+            subject_forward_eps = _subject_forward_eps(info)
+            if subject_forward_eps is None:
+                errors.append(f"subject {subject}: no usable forward EPS consensus in USD")
+        except Exception as exc:
+            # Class name only: the text can carry a URL with a session crumb.
+            # YfCallError is yfinance_call's wrapper; name what it wraps.
+            if not isinstance(exc, YfRateLimitError):
+                exc = exc.__cause__ or exc
+            errors.append(f"subject {subject}: {type(exc).__name__}")
+
     raw_ps_evr: Dict = {}
-    for ticker in tickers:
+    for ticker, symbol in requests.values():
         resolved_ticker = ticker
         try:
-            multiples, info = _try_fetch(ticker, field_map, yf)
+            multiples, info = _try_fetch(symbol, field_map, yf)
 
             # If bare ticker fails, try common exchange suffixes
             if not multiples and "." not in ticker:
@@ -270,9 +327,21 @@ def fetch_peer_multiples(tickers: List[str]) -> Dict:
             continue
 
         if multiples:
-            # The ratio comes from the same fetch as the record it sits next
-            # to: a repeated ticker replaces both, or neither.
-            raw_ps_evr.pop(ticker, None)
+            name = info.get("longName")
+            currency = normalize_currency(info.get("currency"))
+            # Only a peer of the USD medians: a home line in JPY must not hide
+            # the US listing.
+            if name and currency == _MEDIANS_BASE_CURRENCY and resolved_ticker == ticker:
+                kept = companies.get(name)
+                if (kept in peers and "forward_pe" in multiples
+                        and "forward_pe" not in peers[kept]["multiples"]):
+                    del peers[kept]
+                    raw_ps_evr.pop(kept, None)
+                    errors.append(f"{kept}: same company as {ticker}")
+                elif kept:
+                    errors.append(f"{ticker}: same company as {kept}")
+                    continue
+                companies[name] = ticker
             if "ps" in multiples and "ev_revenue" in multiples:
                 raw_ps_evr[ticker] = (info[field_map["ps"]]
                                       / info[field_map["ev_revenue"]])
@@ -284,7 +353,7 @@ def fetch_peer_multiples(tickers: List[str]) -> Dict:
                 # invariant 3 — normalize the raw yfinance value (collapses
                 # lowercase / padded / unsupported drift to None so the
                 # `!= "USD"` gate fails closed correctly).
-                "currency": normalize_currency(info.get("currency")),
+                "currency": currency,
             }
             if resolved_ticker != ticker:
                 peers[ticker]["resolved_as"] = resolved_ticker
@@ -355,7 +424,7 @@ def fetch_peer_multiples(tickers: List[str]) -> Dict:
     import datetime as _dt
 
     result = {
-        "peers": peers,                                       # unchanged: ALL fetched
+        "peers": peers,
         "medians": medians,                                   # NOW: USD-only
         "medians_currency": _MEDIANS_BASE_CURRENCY,           # NEW
         "medians_excluded_tickers": medians_excluded_tickers, # NEW
@@ -389,6 +458,8 @@ def fetch_peer_multiples(tickers: List[str]) -> Dict:
         # without a stamp the jump is indistinguishable from stale reuse.
         "fetched_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
     }
+    if subject:
+        result["subject"] = {"ticker": subject, "forward_eps": subject_forward_eps}
     if errors:
         result["errors"] = errors
 
@@ -403,11 +474,14 @@ def _main():
     )
     parser.add_argument("--tickers", required=True, nargs="+",
                         help="Space-separated peer ticker symbols")
+    parser.add_argument("--subject", default=None,
+                        help="The analysed company: record its forward EPS "
+                             "beside the peers, outside every median")
     parser.add_argument("--output", default=None,
                         help="Output file path (default: stdout)")
     args = parser.parse_args()
 
-    result = fetch_peer_multiples(args.tickers)
+    result = fetch_peer_multiples(args.tickers, args.subject)
 
     from scripts.cli_utils import write_output
     write_output(result, args.output)
@@ -415,7 +489,7 @@ def _main():
         succeeded = result.get("tickers_succeeded", [])
         errors = result.get("errors", [])
         print(
-            f"peers: {len(succeeded)}/{len(args.tickers)} tickers OK"
+            f"peers: {len(succeeded)}/{len(result.get('tickers_requested', args.tickers))} tickers OK"
             f"{f', {len(errors)} errors' if errors else ''}"
             f" → {args.output}",
             file=sys.stderr,

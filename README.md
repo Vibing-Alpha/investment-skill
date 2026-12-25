@@ -119,7 +119,8 @@ Updates are opt-in and never overwrite your local edits. Release notes:
 
 Python 3.10+, `yfinance` + `PyYAML`. Two data-API keys are required —
 `FINANCIAL_DATASETS_API_KEY` (financialdatasets.ai) and `FMP_API_KEY`
-(financialmodelingprep.com); `FINNHUB_API_KEY` (finnhub.io) is optional.
+(financialmodelingprep.com); `FINNHUB_API_KEY` (finnhub.io) is optional,
+but without it most reruns re-analyse a ticker instead of reusing the last run.
 
 ---
 
@@ -215,4 +216,4 @@ python3 -m scripts.update apply     # 快进到最新版 + 显示更新日志
 
 Python 3.10+,`yfinance` + `PyYAML`。需要两个数据 API key:`FINANCIAL_DATASETS_API_KEY`
 (financialdatasets.ai)和 `FMP_API_KEY`(financialmodelingprep.com);
-`FINNHUB_API_KEY`(finnhub.io)可选。
+`FINNHUB_API_KEY`(finnhub.io)可选;没有它,大多数重跑会重新分析,不能复用上次的结果。

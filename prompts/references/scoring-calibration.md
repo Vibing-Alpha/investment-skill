@@ -67,7 +67,7 @@ correlated symptoms of one bad record, not cause-and-effect in our pipeline.
 NOT trust or cite the API-derived capital-efficiency ratios in the
 **Profitability / capital-efficiency** sub-score. Compute leverage from
 `total_debt / shareholders_equity` (sign-unaffected by the PP&E anomaly). Flag
-the anomaly in `red_flags` / evidence — surfacing it as-is is correct; never
+the anomaly in `data_quality_caveats` / evidence — surfacing it as-is is correct; never
 fabricate a replacement ratio. A re-run after the feed corrects may close it.
 
 ### 3. GAAP vs non-GAAP EPS divergence — score the right earnings base, show both
@@ -148,11 +148,11 @@ industry-growth durability. A demand inflection that is really a cycle peak is
 not a durable forward catalyst.
 
 The one-time-item rule (Fundamental §5) applies to the Forward read too.
-Record each surprise as `score-forward.md` requires — the company's disclosed
-actual against a consensus of the same basis, never a GAAP actual with an
-item removed by you; `unknown` when the basis cannot be established. When a
-non-recurring item produced a beat, keep the recorded result and say in the
-evidence that recurring earning power did not beat.
+Record each surprise as `score-forward.md` requires: actual and consensus on
+one basis, never a GAAP actual with an item removed by you; `unknown` when the
+basis cannot be established. When a non-recurring item produced a beat, keep
+the recorded result and say in the evidence that recurring earning power did
+not beat.
 
 When a non-USD / ADR name forces you to read raw statement rows, the
 currency-mixed-rows handling inline in each prompt governs *which numbers are

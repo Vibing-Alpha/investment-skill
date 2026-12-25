@@ -207,7 +207,11 @@ interpretation, not a mechanical zone classification.
 For each holding and watchlist candidate with analysis data:
 
 1. **Thesis status** — Is the original thesis still intact? Check
-   invalidation criteria from `investment_thesis.json`.
+   invalidation criteria from `investment_thesis.json`. One that starts with
+   `Upside: ` would turn a cautious thesis positive: it is never a reason to
+   reduce or exit. Older theses lack the prefix: judge their criteria by meaning. A condition that `thesis.conviction_reasoning` names as fired
+   is a break too, although the new thesis replaced it, and one it could not check
+   is unknown, not intact: weigh it and say what you decided.
 2. **Price vs thesis** — Compare current price to entry conditions
    (for buys) or exit triggers (for sells). What has changed since
    the thesis was written?
@@ -284,7 +288,8 @@ axis a name can qualify through EITHER:
   trigger**: a 1.5x session without a closing-basis new high is not path A.
   `price_volume_relationship: "bullish_confirmation"` is a DIFFERENT and
   weaker fact — the last 5 sessions' average volume above **110%** of the
-  prior 20-session average while price rose — and it can never substitute for
+  prior 20-session average while price rose by at least half of its average
+  daily move — and it can never substitute for
   the single-session 1.5x confirmation.
 - **Path B — repair / reversal.** The injected repair/reversal checklist. Its
   legs map onto the contracted facts: 放量收复关键均线簇并站稳 →
@@ -528,7 +533,7 @@ For each ticker, determine an action:
   but only once their entry conditions are otherwise met; size, cadence, and
   the entry conditions themselves come only from the injected principles.
 - **add** — increase existing position
-- **hold** — no change, thesis intact
+- **hold** — no change to the position
 - **reduce** — decrease position size
 - **exit** — close entire position
 - **skip** — watchlist name not entered this run; record the concrete entry
@@ -566,6 +571,8 @@ After per-ticker analysis:
    and capital efficiency (higher CE gets capital first). Rank a negative-ER
    name by its ER, not its stored CE: a thesis written before CE = ER for
    ER <= 0 stored ER/|max_downside| there, which ranks a deeper downside better.
+   A null ER/CE has no rank and cannot be re-read against today's price: say it
+   is not computable and decide that name on its other evidence.
 3. **Conflict resolution** — If buying two stocks in the same sector
    would breach concentration limits, which gets priority? Explain
    your reasoning.
@@ -573,7 +580,9 @@ After per-ticker analysis:
    - Type: one of `gtc`, `limit`, `loc`, `market`, `moc`, `stop`,
      `stop_limit`, `stop_market` (the full schema vocabulary — see the
      `orders_proposed` example below)
-   - Shares: how many (consider position sizing relative to conviction).
+   - Shares: how many (consider position sizing relative to conviction; conviction
+     is certainty in the thesis as stated, so high conviction in a cautious thesis
+     is no reason for a larger position).
      Integer or fractional — both are schema-valid
    - Price: which field to use is fixed per type. **Authoring contract for
      PROPOSED orders** — this says what to EMIT, not what the validator

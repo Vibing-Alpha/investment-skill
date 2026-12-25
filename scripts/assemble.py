@@ -486,7 +486,8 @@ def _is_no_annual_report_yet(entry) -> bool:
 # (14-day BQ / 7-day thesis), and the freshness note + data_freshness ARE
 # delivered to the decision layer as disclosure via the portfolio skill's
 # BQ-summary whitelist. Do not re-propose a cutoff without a cadence-aware
-# design.
+# design. fetch's 500-day limit is not one: no filer's latest statements are
+# that old, so it marks rows of another company, not late ones.
 def compute_freshness_note(validation):
     """Build a freshness note from validation data, or return None if fresh.
 
@@ -1414,7 +1415,7 @@ def main():
 
     # Propagate the deterministic mixed-currency marker. fetch.py persists
     # `currency_consistency` onto 02_financial_data.json ONLY on the mixed
-    # path (USD-native financials carry no block), so its mere presence is the
+    # path (single-currency financials carry no block), so its mere presence is the
     # signal: field-level USD/native mixing that the self-repair did or did not
     # resolve. Recording it here makes the corruption a machine-readable fact in
     # the canonical artifact instead of leaving it to whatever the synthesis LLM

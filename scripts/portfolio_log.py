@@ -1768,8 +1768,8 @@ def _verify_source_hash(
     in decisions.json would reference principles the user has since
     deleted or changed.
 
-    Hash formula matches SKILL.md §Step 1 (compile stage):
-        sha256(json.dumps(principles, ensure_ascii=False).encode()).hexdigest()
+    Both sides use `canonical_policy_hash` in scripts/schemas/strategy.py;
+    its docstring lists the keys it covers.
 
     If either file is missing, we skip the check (initial setup, or
     environments without a compiled file). Tests bypass via allow_stale
@@ -2323,9 +2323,8 @@ def cmd_write(args: argparse.Namespace) -> int:
                 "portfolio_log: REFUSED — .decision_ctx.json seal "
                 "exists but is unreadable or malformed (no "
                 "state_file_sha256); cannot verify the decisions "
-                "were authored against the current state. Re-run "
-                "the Step-5 seal (or delete the file to proceed as "
-                "a legacy unsealed flow).",
+                "were authored against the current state. Discard "
+                "this run and start it over.",
                 file=sys.stderr,
             )
             return 2
@@ -2610,7 +2609,9 @@ def cmd_write(args: argparse.Namespace) -> int:
     # This fires when --stress-test was omitted (e.g. a Step-7 re-run forgot
     # the flag) or the validator output was missing/empty/invalid. Producer-
     # consumer rule #4 — missing safety data is a warning, never a silent skip.
-    if (orders or open_orders_state) and stress is None:
+    # A file that was given and holds no stress section is no verdict, so it is
+    # refused for an all-hold run too.
+    if stress is None and (orders or open_orders_state or args.stress_test is not None):
         # Cold review 2026-06-11 R3 HIGH-2, escalated by R4 HIGH-3: proposed
         # orders AND working broker orders are both stress inputs; a log
         # without cash-survivability coverage for either is not an audit
@@ -2619,9 +2620,10 @@ def cmd_write(args: argparse.Namespace) -> int:
         # artifact, so reaching here means the orchestration skipped it.
         print(
             f"portfolio_log: REFUSED — {len(orders)} proposed order(s) and "
-            f"{len(open_orders_state)} open order(s) but NO stress_test. "
-            "Run scripts.validate --output <path> and pass --stress-test "
-            "<path> (an all-hold run with no open orders may omit it).",
+            f"{len(open_orders_state)} open order(s) but NO stress_test"
+            + (f" in {args.stress_test!r}. " if args.stress_test is not None else ". ")
+            + "Run scripts.validate --output <path> and pass --stress-test "
+            "<path> (an all-hold run with no open orders may omit the flag).",
             file=sys.stderr,
         )
         return 2
@@ -3137,9 +3139,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     w.add_argument("--stress-test", default=None, help="validate.py output JSON")
     w.add_argument("--output-dir", required=True)
     w.add_argument("--etf-manifest", default=None,
-                   help="Step 4.5 .etf_manifest.json — re-verifies each ETF buy's seal")
+                   help="Step 5 .etf_manifest.json — re-verifies each ETF buy's seal")
     w.add_argument("--decision-seal", default=None,
-                   help="Step 5.5 .etf_decision_ctx.json (with --etf-manifest)")
+                   help="Step 5 .etf_decision_ctx.json (with --etf-manifest)")
     w.add_argument("--reports-root", default="reports",
                    help="Stored-artifact root the split check reads")
     w.add_argument(

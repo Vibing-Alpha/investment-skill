@@ -103,7 +103,8 @@ SETUP_SKILL = "stock-v7-setup"  # resolver-core identity only (own tail/flow)
 PREFLIGHT_BASE_SKILLS = ("score-business", "investment-thesis",
                          "screen-stocks", "research-industry", "etf-thesis")
 PREFLIGHT_PORTFOLIO_SKILLS = ("portfolio", "monitor", "generative-ui")
-_GATE_CMD = r'(?:"\$PYBIN"|python3) -m scripts\.config_gate check'
+_GATE_CMD = (r'(?:"\$PYBIN"|python3|sh "<captured-abs-ROOT>/scripts/py\.sh")'
+             r' -m scripts\.config_gate check')
 _PREFLIGHT_SEC_RE = re.compile(
     r"^##+\s*Preflight: Money-path config\b.*?(?=^##\s|\Z)", re.DOTALL | re.MULTILINE)
 # ONLY fenced ```bash / ```sh blocks count as executable (prose / inline code
@@ -861,7 +862,8 @@ def bootstrap(root: Path, *, yes: bool, prefer_copy: bool) -> int:
     elif env_example.exists():
         lines = _read(env_example).splitlines()
         print("  Get keys: financialdatasets.ai (required) · "
-              "financialmodelingprep.com (FMP, required) · finnhub.io (optional)")
+              "financialmodelingprep.com (FMP, required) · finnhub.io (optional, "
+              "but most reruns re-analyse without it)")
         # Default each key to its current env var: interactive → press-enter
         # reuses an exported key; non-interactive (`--yes`/no-tty) → keys come
         # straight from the environment (CI / automated setup).
@@ -869,7 +871,8 @@ def bootstrap(root: Path, *, yes: bool, prefer_copy: bool) -> int:
                       default=os.environ.get("FINANCIAL_DATASETS_API_KEY", ""))
         fmp = _prompt("  FMP_API_KEY (required): ", secret=True, yes=yes,
                       default=os.environ.get("FMP_API_KEY", ""))
-        fin = _prompt("  FINNHUB_API_KEY (optional, enter to skip): ", secret=True, yes=yes,
+        fin = _prompt("  FINNHUB_API_KEY (optional, but most reruns re-analyse without it; "
+                      "enter to skip): ", secret=True, yes=yes,
                       default=os.environ.get("FINNHUB_API_KEY", ""))
         lines = _set_env_value(lines, "FINANCIAL_DATASETS_API_KEY", fds or None)
         lines = _set_env_value(lines, "FMP_API_KEY", fmp or None)
@@ -1277,7 +1280,7 @@ def doctor(root: Path, *, deep: bool = False) -> int:
                      f"then run /stock-v7-setup (bootstrap --confirm)")
             else:
                 emit(_WARN, f"API key {name}",
-                     "not set (optional — news fallback disabled)")
+                     "not set (optional, but most reruns re-analyse without it)")
 
     # 7. Network, default tier (non-spending: no API key is sent).
     from scripts.constants import BASE_URL, FMP_BASE_URL

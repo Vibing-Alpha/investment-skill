@@ -29,7 +29,8 @@ FCF_SELECTION_REASON_BOTH_INVALID_NULL = "both_invalid_null"
 FCF_SELECTION_REASON_SHARES_UNAVAILABLE = "shares_unavailable"
 # Emit-phase failures, share-basis gate (plan 2026-11-12, ISS-081): a valid
 # TTM exists and shares are positive, but a split is dated after the share
-# count (price is split-adjusted, the count may not be), or the split
+# count (price is split-adjusted, the count may not be), price x the count is
+# far below the company's own cap (same code, `errors` says which), or the split
 # history is missing / does not reach the share count's date. Values equal
 # scripts.corporate_actions.SHARE_BASIS_UNVERIFIED / SPLIT_HISTORY_UNKNOWN.
 # fcf_per_share=None in both cases.

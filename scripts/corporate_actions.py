@@ -37,7 +37,7 @@ from typing import Any, Optional
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
-from scripts.cli_utils import normalize_ticker
+from scripts.cli_utils import normalize_ticker, write_output
 
 _ET = ZoneInfo("America/New_York")
 
@@ -235,6 +235,9 @@ def _fmt(x: float) -> str:
 # ------------------------------------------------------------ D1: positions
 
 SHARE_BASIS_UNVERIFIED = "share_count_basis_unverified"
+# `reason` of the price file's cap record when fetch took the company's own cap
+# because the reported count reaches less than 80% of it.
+SHARE_COUNT_BELOW_COMPANY_CAP = "share_count_below_company_cap"
 SPLIT_HISTORY_UNKNOWN = "split_history_unknown"
 _REFETCH_REMEDY = (
     "python3 -m scripts.fetch -t <TICKER> -o <SCRATCH_DIR> --categories "
@@ -269,19 +272,34 @@ def latest_share_row(financials) -> Optional[tuple]:
     return None
 
 
+def _name_splits(rows) -> str:
+    return ", ".join(f"{r['date'].isoformat()} "
+                     f"{_fmt(r['numerator'])}:{_fmt(r['denominator'])}"
+                     for r in rows)
+
+
+def splits_after(split_record, day: str) -> str:
+    """The known splits dated after `day`, as `2026-07-02 4:1, ...`."""
+    rows = _split_rows(split_record.get("rows")) if isinstance(split_record, dict) else None
+    since = _as_date(day)
+    return _name_splits(r for r in rows or () if since and r["date"] > since)
+
+
 def share_basis_verdict(split_record, shares_as_of):
     """``(verdict, detail)`` — may a price be multiplied by a share count
     dated ``shares_as_of``?
 
     ``ok``: the split record is readable, complete from on or before
     ``shares_as_of``, and has no split dated after it.
-    ``share_count_basis_unverified``: a split is dated after the share count.
+    ``share_count_basis_unverified``: a split is dated after the share count,
+    wherever the history starts: a gap before a known split does not hide it.
     Price history is retroactively split-adjusted; the count may or may not
     be restated (NOW: not, ANET: yes), and nothing here can tell which, so
     the product is refused rather than rescaled (loop-20261111 ISS-081: P/E
     median 5.0 -> 2.5, FCF/share 8.0 -> 16.0, both status ok).
     ``split_history_unknown``: the record or the date is unreadable, or the
-    record does not reach back to the share count. Unknown is not "no split".
+    record shows no later split but does not reach back to the share count.
+    Unknown is not "no split".
     A split ON the share-count date is treated as reflected in it.
     """
     as_of = _as_date(shares_as_of) if isinstance(shares_as_of, str) else None
@@ -300,21 +318,19 @@ def share_basis_verdict(split_record, shares_as_of):
         return SPLIT_HISTORY_UNKNOWN, (
             "the split record is unreadable (rows or covered_from). "
             f"Remedy: {_REFETCH_REMEDY}")
-    if covered > as_of:
-        return SPLIT_HISTORY_UNKNOWN, (
-            f"split history starts {covered.isoformat()}, after the share "
-            f"count dated {as_of.isoformat()}: a split in between would be "
-            "invisible")
     later = [r for r in rows if r["date"] > as_of]
     if later:
-        named = ", ".join(f"{r['date'].isoformat()} "
-                          f"{_fmt(r['numerator'])}:{_fmt(r['denominator'])}"
-                          for r in later)
+        named = _name_splits(later)
         return SHARE_BASIS_UNVERIFIED, (
             f"split(s) {named} after the share count dated "
             f"{as_of.isoformat()}: price history is split-adjusted, the "
             "reported share count may not be, so price x shares is refused "
             "until a filing dated after the split")
+    if covered > as_of:
+        return SPLIT_HISTORY_UNKNOWN, (
+            f"split history starts {covered.isoformat()}, after the share "
+            f"count dated {as_of.isoformat()}: a split in between would be "
+            "invisible")
     return "ok", None
 
 
@@ -643,9 +659,7 @@ def _cmd_check(args) -> int:
         print(f"[split-check] FATAL: {exc}", file=sys.stderr)
         return 2
     out = Path(args.output)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(to_json(verdict), indent=2, ensure_ascii=False) + "\n",
-                   encoding="utf-8")
+    write_output(to_json(verdict), out)
     for u in verdict.unreconciled:
         print(f"[split-check] UNRECONCILED {u['message']}", file=sys.stderr)
     for p in verdict.pre_split_thesis:
@@ -656,6 +670,32 @@ def _cmd_check(args) -> int:
 
 
 TTM_EPS_UNAVAILABLE = "ttm_eps_unavailable"
+
+
+def share_count_verdict(price_doc, shares_as_of):
+    """``share_basis_verdict`` for a price file, plus the second reason its
+    share count may not be used: it is not the whole company.
+
+    COHR 20260807: 155.5M shares x 379 = 59.0bn beside a company cap of 74.2bn;
+    six days later the provider served 195.6M for the same date. `scripts.fetch`
+    measures that gap and records it; this reads the record. A split is named
+    first: the next filing cures it.
+    """
+    doc = price_doc if isinstance(price_doc, dict) else {}
+    verdict, detail = share_basis_verdict(doc.get("splits"), shares_as_of)
+    if verdict != "ok":
+        return verdict, detail
+    snapshot = doc.get("snapshot")
+    record = (snapshot.get("market_cap_reconciliation")
+              if isinstance(snapshot, dict) else None)
+    if not (isinstance(record, dict)
+            and record.get("reason") == SHARE_COUNT_BELOW_COMPANY_CAP):
+        return verdict, detail
+    refused = record.get("refused")
+    detail = refused.get("detail") if isinstance(refused, dict) else None
+    return SHARE_BASIS_UNVERIFIED, (
+        (detail if isinstance(detail, str) else None)
+        or "price x the reported share count is far below the company's own cap")
 
 
 def share_basis_report(price_doc, financials, *, ticker: str,
@@ -669,7 +709,7 @@ def share_basis_report(price_doc, financials, *, ticker: str,
     a hand calculation reads.
 
     ``verdict`` gates market cap / P/S / P/B / EV/EBITDA: the share count
-    from ``latest_share_row`` against the split record. ``pe_verdict`` gates
+    from ``latest_share_row``, by ``share_count_verdict``. ``pe_verdict`` gates
     P/E: the newest quarterly income row against the split record (a balance
     sheet already past a split does not certify pre-split EPS), plus a TTM
     EPS that ``normalize._compute_ttm_eps`` can form — it already refuses a
@@ -683,7 +723,7 @@ def share_basis_report(price_doc, financials, *, ticker: str,
     fin = financials if isinstance(financials, dict) else {}
     row = latest_share_row(fin)
     shares_as_of = row[1] if row else None
-    verdict, detail = share_basis_verdict(record, shares_as_of)
+    verdict, detail = share_count_verdict(price_doc, shares_as_of)
     income = fin.get("income_statements")
     quarters = [q for q in (_filter_quarterly_stmts(income)
                             if isinstance(income, list) else [])

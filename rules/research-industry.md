@@ -111,6 +111,8 @@ bound form (see `.claude/rules/anti-hallucination.md`):
   WebSearch call before any research content; if the host lacks the tool
   or the call errors it reports `cannot complete: host lacks WebSearch`
   and the run STOPS — model memory is never an acceptable fallback.
+  A spent search budget is reported as
+  `cannot complete: WebSearch budget used up` instead (prompt §preflight).
 
 ### Source quality tiers (informational, not enforced)
 

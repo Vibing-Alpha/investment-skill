@@ -26,9 +26,8 @@ reuse chain and must NOT be re-stamped — so the orchestrator simply does
 not invoke this CLI on reuse. This CLI itself always overwrites, mirroring
 how `stamp_thesis_meta` always sets the three required fields.
 
-Run in SKILL.md Step 4 (rerun branch), AFTER the events agent writes
-events.json and BEFORE synthesis (Step 6) / alpha freshness (Step 6.5)
-consume it.
+Run by `scripts.thesis.step events-check` on the staged `<run>/.new/events.json`,
+before that file replaces `<run>/events.json`.
 
 Idempotent + non-destructive: only `meta.generated_at` is set
 authoritatively; every other `meta.*` field (e.g. `output_version`) and the
@@ -36,7 +35,7 @@ entire body are preserved.
 
 Usage:
     python3 -m scripts.thesis.stamp_events_meta \\
-        --report-dir reports/AAPL/20260522
+        --report-dir reports/AAPL/20260522/.new
 """
 
 from __future__ import annotations

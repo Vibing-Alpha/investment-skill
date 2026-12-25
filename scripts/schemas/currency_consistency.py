@@ -206,9 +206,10 @@ def detect_mixed_currency(income_statements: list[dict]) -> dict:
 # ---------------------------------------------------------------------------
 
 # Fields already converted to USD on mixed rows (left UNCHANGED by repair).
-# The mix is created by the H-block (scripts.fetch._repair_financials_currency_marker
-# docstring), which converts exactly scripts.adr.correct.ADR_CORRECT_MONEY_FIELDS —
-# so that registry IS this set: one source (loop-20261111 ISS-075). A second,
+# The mixes seen so far were made by the fetch's own ADR step, which converted
+# exactly scripts.adr.correct.ADR_CORRECT_MONEY_FIELDS in the saved rows (until
+# 2026-12-25; it now works on a copy) — so that registry IS this set: one source
+# (loop-20261111 ISS-075). A second,
 # hand-kept list once named interest_expense / current_debt / non_current_debt /
 # net_income_non_controlling_interests and two cash-flow lines as already USD;
 # real MRAAY (20260813 mixed vs 20260904 native, same periods) showed all six
@@ -360,6 +361,8 @@ def repair_mixed_currency(financial_data: dict) -> dict:
     all hold → mutate `financial_data` in place to the repaired USD statement +
     stamp a `currency_consistency` provenance marker. If any identity fails →
     leave `financial_data` UNCHANGED and report unrepairable (caller fail-closes).
+    So does a row tagged in another currency than USD: the strategy holds only
+    for a USD tag over native fields, and rewrote filed yen (total assets +11%).
 
     Returns {"status": "repaired" | "unrepairable" | "not_needed", ...}.
     """
@@ -368,6 +371,17 @@ def repair_mixed_currency(financial_data: dict) -> dict:
     income = financial_data.get("income_statements") or []
     if detect_mixed_currency(income)["status"] != "mixed":
         return {"status": "not_needed"}
+
+    for fam in ("income_statements", "balance_sheets", "cash_flows"):
+        for row in financial_data.get(fam) or []:
+            tag = row.get("currency") if isinstance(row, dict) else None
+            if tag is None or (isinstance(tag, str) and tag.strip().upper() == "USD"):
+                continue
+            return {
+                "status": "unrepairable",
+                "reason": f"row_not_tagged_usd: {fam} {row.get('report_period')!r} is tagged {tag!r}",
+                "non_usd_tag": tag,
+            }
 
     # B: per-period FX via the SAME mixed-evidence predicate as detect (high OR
     # low direction AND revenue floor). Sub-floor artifact periods, deadband

@@ -18,7 +18,7 @@ weights + thesis_line + key_strengths/risks), `signal`, `thesis`, `conditions`
 section carries `available` (bool) and `src` (which artifact the values came from). Read no
 other file.
 
-## The data-fidelity contract — NON-NEGOTIABLE (this is a money tool)
+## The data-fidelity contract (this is a money tool)
 
 A dashboard that shows a wrong number is worse than no dashboard. So you never retype, compute,
 round-into, or invent a number. Instead:
@@ -54,6 +54,8 @@ round-into, or invent a number. Instead:
 For any section with `available: false`, render a muted "not computed" state (e.g. "Thesis not
 run — `/investment-thesis TICKER` to populate"). NEVER fabricate a value, a score, or a
 condition for an unavailable section. Absence is shown as absence — unknown is not zero.
+Where a thesis ran, a null stance, ER or CE shows "not computable", in the header and the table rows
+too. Test for null before you compare or format it (`null <= 0` is true); never show `null`, 0 or a badge.
 
 ## Provenance
 
@@ -107,12 +109,14 @@ layout. Both obey the SAME data-fidelity contract above.
 1. **Verdict header** — ticker (as `code`), as_of date, a conviction badge (high/medium/low),
    and the three headline figures: expected return %, max downside %, capital efficiency (a
    ratio when ER > 0; when ER <= 0 show the ER itself as a percent, never the stored CE, which
-   an older thesis holds as ER/|max_downside|). Use a
-   neutral semantic color for the badge (success/warning/danger), not decorative.
+   an older thesis holds as ER/|max_downside|). In both
+   layouts the badge has one neutral color at every level: conviction is certainty in the
+   thesis, which can be cautious.
 2. **Business quality** — overall score prominent; fundamental/forward/industry as a small bar
    chart with the weights labeled; key strengths and key risks as two short lists.
 3. **Signal & thesis** — dominant signal + alignment; the thesis statement verbatim.
 4. **Conditions** — two lists: "entry attractive if" and "thesis invalid if", verbatim.
+   Move each `Upside: ` entry to a third list, "would turn the thesis positive".
 5. **Valuation & technical** — stance + confidence; entry favorability.
 6. **Catalysts** — a compact table of upcoming events (event + date), if any.
 

@@ -21,20 +21,30 @@ This dimension's methodology REQUIRES current external information
 1. **Preflight — run FIRST.** Before producing any analysis content,
    execute ONE real WebSearch tool call (e.g.
    `"<TICKER> stock news {CURRENT_YEAR}"`). If the WebSearch tool is
-   unavailable on this host or the call errors: STOP and report exactly
+   unavailable on this host or the call errors for any reason but a spent
+   search budget: STOP and report exactly
    `cannot complete: host lacks WebSearch`. Never fall back to model
    memory, and never emit a `[WebSearch: ...]` tag without a real search
    result behind it.
+   When a call is refused because the search budget is spent, and a query that
+   can change a score or the next earnings date has not run yet: STOP and report
+   `cannot complete: WebSearch budget used up`, then the host's refusal text.
+   Otherwise finish, and name the open questions as rule 3 says.
 2. **Bound tag form.** Every WebSearch-sourced claim must bind
    outlet + url + access-date:
    `[WebSearch: <outlet>, <url>, accessed <YYYY-MM-DD>]` — the url is the
    actual page consulted (http/https, no whitespace; percent-encode any
-   comma in it), the access date is today's run date. The outlet is the
+   comma in it), the access date is today's run date (an unchecked
+   item kept from the prior run keeps its old one). The outlet is the
    publisher's name only — a publication vintage may follow it
    (`Statista {CURRENT_YEAR}`), but no article title and no comma (`Reuters`, not
    `Reuters, Inc.`: the validator ends the outlet at the first comma). One
    space after each comma. Multiple sources → multiple tags. Bare
    `[WebSearch: outlet]` tags fail the runtime validator and abort the run.
+3. **Search cap.** At most 20 WebSearch calls in total. All agents of a turn
+   share one budget, so what you spend here is taken from the next agent. Run
+   first the queries whose answer can change a score or the next earnings date;
+   name each question you did not get to in `data_quality_caveats`.
 
 ## Dimensions
 
@@ -64,10 +74,13 @@ Analyze:
   and reduce the weight of this signal — never fabricate quarters.
   Consensus differs by vendor and EPS basis (MSFT Q2 FY26: $3.97 LSEG vs
   $3.88–3.92 Zacks). Use ONE named consensus source and ONE basis for every
-  quarter — the basis the company headlines (adjusted when it reports
-  non-GAAP) — and record both in each `beat_miss_history` row. Never compare a
-  GAAP actual with an adjusted estimate. `07_earnings` carries no basis label:
-  match its actual against the company's release to learn its basis.
+  quarter — the basis the company headlines (adjusted when it reports non-GAAP;
+  GAAP-only companies: see below) — and record both in each `beat_miss_history`
+  row. Never compare a GAAP actual with an adjusted estimate. `07_earnings`
+  carries no basis label: match its actual against the company's release to
+  learn its basis. For a company that headlines only GAAP EPS, set its reported
+  actual beside a GAAP estimate; if no GAAP series covers the history, set a
+  vendor's adjusted estimate beside that vendor's own adjusted actual and say that the basis is the vendor's.
 - Estimate revision trend — are analysts raising or cutting?
   **Data reality:** `06_analyst_estimates.json` is a POINT-IN-TIME snapshot
   with no revision timestamps. Some rows carry `*_low` / `*_high`: that is
@@ -80,7 +93,8 @@ Analyze:
   **The LEVEL can be stale too, and there is no timestamp to tell you.**
   Before quoting a forward estimate, sanity-check it against the two things
   you can see: the latest reported actual in `02_financial_data` (revenue;
-  EPS only once its basis matches the estimate's), and the
+  EPS only once its basis matches the estimate's; neither unless
+  `statement_currency` equals the `currency` of the rows), and the
   company's own guidance (WebSearch, bound tag). Measured misses in one run:
   RKLB's next-quarter revenue estimate was $217.0M — BELOW the $234.1M it had
   already reported and the $250M guidance floor; BE's was $871.9M against a
@@ -130,6 +144,11 @@ certain non-US firms) choose not to provide numeric guidance. In these cases:
 - Do not penalize below 4 solely for absence of numeric guidance
 - Note the absence explicitly in evidence
 
+`guidance_available` and `guidance_track_record` are about revenue or profit
+guidance. A company that guides only another line (GOOG: capital expenditure)
+gets `false` and `unavailable`, and the rules above; put the record of that line
+in `data_points`.
+
 Scoring anchors:
 - 9-10: Specific, conservative guidance with strong beat-and-raise track record
 - 7-8: Clear guidance, generally reliable, occasional raise
@@ -155,8 +174,12 @@ Analyze:
   Recent insider trades are in `04_insider_data.json`. Read each row's
   `transaction_type`: a tax-withholding row carries no view. The feed has no
   10b5-1 flag, so an unlabelled sale is not evidence of a discretionary one.
-  A file whose `trades` list is empty or missing is `unknown`, not neutral —
-  the fetch writes an empty list when the feed failed.
+  `trades` holds only the newest 50 rows; `summary` counts the trailing six
+  months, and only when `coverage.six_months_complete` is `true` is that the whole
+  window. Purchases counted in `summary.plan_purchase_count` (10 or more people on
+  one date at one price) are an employee plan or a share offering, not conviction.
+  A file whose `trades` list is empty or missing is `unknown`, not
+  neutral: the feed failed.
 - **Strategic consistency**: Are they pivoting too often, or staying the course?
 
 Use filing quotes. "Management said X in Q{QUARTER} {CURRENT_YEAR} 10-Q, and Y actually happened"
@@ -200,10 +223,22 @@ What specific events could materially change the thesis in the next 6-18 months?
 Identify and assess:
 - Earnings dates (next 2 quarters)
 - Product launches or major milestones
-- Regulatory decisions
+- Regulatory decisions, lawsuits and investigations: run one search for these
+  alone, because the news file holds ten headlines (LHX: a federal inspector
+  general was asked to investigate a contract, and no scoring agent saw it)
 - Contract wins/renewals
 - Industry events or conferences
 - M&A activity (acquirer or target)
+
+When the dispatch gives you the prior run's calendar, risks, flags, caveats and
+catalyst data points, say for each item still open in the prior run that bears on this dimension
+whether it is open, resolved or not checked. An open one goes in the calendar or
+in the `data_points` of `catalyst_density`, and in `red_flags` only when the prior
+run listed it there or new evidence makes it one, with its source from this run; a
+resolved one goes in `data_points` with its source; one you did not check, or a data
+gap that remains, goes in `data_quality_caveats`; an unchecked prior red flag
+also stays in `red_flags`, and an unchecked future event in the calendar, each with its
+old source and access date and the words `not checked this run`.
 
 For each catalyst:
 - Date or expected timeframe (MUST come from API or WebSearch, never memory).
@@ -211,9 +246,9 @@ For each catalyst:
   date in US Eastern time as the dispatch gives it (not your own clock): a
   past event is evidence for a sub-score, not a catalyst.
 - Date precision — be honest about what you actually know:
-  - `confirmed`: **the issuer or the exchange itself has published this exact
-    date** — a company IR events page, a press release, an 8-K, an exchange
-    notice. The item's own `source` tag must be that publication. No
+  - `confirmed`: **the issuer, the exchange, or the authority that decides the
+    event has itself published this exact date** — a company IR events page, a
+    press release, an 8-K, an exchange notice, a court's own calendar. The item's own `source` tag must be that publication. No
     third-party or aggregator calendar can establish `confirmed`, however
     exact its date looks; and where such a source labels its own date
     unconfirmed or estimated, `confirmed` is forbidden outright — repeating
@@ -263,7 +298,7 @@ Write a JSON file with this structure:
 {
   "dimension": "forward",
   "ticker": "AAPL",
-  "overall": 7.0,
+  "overall": 7.05,
   "sub_scores": {
     "eps_expectations": {"score": 7, "weight": 20},
     "guidance_quality": {"score": 8, "weight": 20},
@@ -303,6 +338,9 @@ Write a JSON file with this structure:
       ]
     }
   },
+  "data_quality_caveats": [
+    "What was missing or not checked, and what it affects"
+  ],
   "red_flags": [
     "Specific problem with its evidence [Filing: 10-Q]"
   ],
@@ -310,7 +348,9 @@ Write a JSON file with this structure:
 }
 ```
 
-`red_flags` is a list of strings, each ending in its source tag; `[]` when none.
+`red_flags` and `data_quality_caveats` are lists of strings; `[]` when none. A
+red flag, and a caveat that states a number, ends in its source tag. A failed feed or a question you could not answer
+goes in `data_quality_caveats`, not in `red_flags`: it is no fact about the business.
 
 `guidance_track_record` is one of conservative | accurate | aggressive |
 unavailable. The file must parse as plain JSON — no comments.
@@ -332,9 +372,14 @@ bracket; write adjacent tags instead. In addition:
   tagged `[API: 03_company_news, ...]`, NOT `[News: ...]` — the only canonical
   KINDs are API/WebSearch/Filing/Calc; the assembler fail-closes on anything else
 - EPS data from API is primary; WebSearch consensus is supplementary — label which is which
+- Statement and estimate amounts are in the currency the file names (`currency`
+  on the statement rows, `statement_currency` in `06_analyst_estimates.json`).
+  When it is not USD, name it beside the amount and do not set the amount
+  against a USD figure. `UNKNOWN`: use only growth between the estimates of
+  that file, not their amounts
 - ADR currency mix: if `02_financial_data.json` carries a `currency_consistency`
   block with `status: "mixed_unrepairable"`, treat statement-derived figures as
-  suspect — some fields are FX-converted to USD while others stay native, so any
+  suspect — some fields are in USD while others are native, so any
   ratio mixing the two is wrong by the FX factor. No field is safe by name —
   `net_income` is one the converter is known to mis-scale. Even a single
   field's YoY/QoQ direction is NOT currency-invariant on these rows: one

@@ -30,7 +30,7 @@ def _is_finite_number(v) -> bool:
     except (TypeError, ValueError):
         return False
 
-from scripts.corporate_actions import SHARE_BASIS_UNVERIFIED, share_basis_verdict
+from scripts.corporate_actions import SHARE_BASIS_UNVERIFIED, share_count_verdict
 from scripts.fcf_constants import (
     DIVERGENCE_THRESHOLD,
     FCF_SELECTION_REASON_BOTH_INVALID_NULL,
@@ -282,35 +282,11 @@ def extract_fcf_inputs(
         if explicit_bad_any is None:
             explicit_bad_any = _any_explicit_non_usd(balance_sheets)
 
-        # The label-based scan above trusts row.currency. It cannot catch the
-        # FDS foreign-issuer bug where rows are labeled "USD" but a subset of
-        # fields is still native currency (MRAAY/Murata). Detect via the
-        # gross-profit accounting identity and fail-close — a mixed statement
-        # silently corrupts every per-share / FCF computation, and the DL3c FX
-        # gate (which also trusts the "USD" label) would NOT convert it.
-        if explicit_bad_any is None:
-            from scripts.schemas.currency_consistency import detect_mixed_currency
-            _cc = detect_mixed_currency(income_statements)
-            if _cc["status"] == "mixed":
-                result["errors"].append(
-                    f"financials_currency_mixed: gross-profit identity violated "
-                    f"(implied FX ~{_cc['implied_fx']} on {len(_cc['mixed_rows'])} "
-                    f"rows) — FDS returned a USD/native field mix under a single "
-                    f"'USD' label; per-share/FCF math would be garbage."
-                )
-                result["fx_failure_reason"] = "financials_currency_mixed"
-                result["fcf_per_share"] = None
-                result["ttm_fcf"] = None
-                result["fcf_source"] = None
-                result["fcf_selection_reason"] = FCF_SELECTION_REASON_BOTH_INVALID_NULL
-                _reason_origin = "gate"
-                result["fcf_divergence_pct"] = None
-                currency_ok = False
-
         # F (codex Loop review): ratio-correction ADRs compute per-ORDINARY-share
         # FCF here (ttm_fcf / outstanding_shares) but the price is per-ADR — a
         # unit mismatch that currency repair does NOT fix. Fail-close until
-        # per-ADR-units handling exists.
+        # per-ADR-units handling exists. Asked before the mix, the order of
+        # historical_multiples: two answers for one ticker stop assemble.
         if currency_ok:
             from scripts.schemas.adr_correction import adr_ratio_correction_required
             if adr_ratio_correction_required(Path(financial_path).parent):
@@ -328,14 +304,39 @@ def extract_fcf_inputs(
                 result["fcf_divergence_pct"] = None
                 currency_ok = False
 
+        # The label-based scan above trusts row.currency. It cannot catch the
+        # FDS foreign-issuer bug where rows are labeled "USD" but a subset of
+        # fields is still native currency (MRAAY/Murata). Detect via the
+        # gross-profit accounting identity and fail-close — a mixed statement
+        # silently corrupts every per-share / FCF computation. Run it whatever
+        # the label: historical_multiples does, and an FX cert on one artifact
+        # only aborts the re-assemble on mixed modes.
+        from scripts.schemas.currency_consistency import detect_mixed_currency
+        _cc = detect_mixed_currency(income_statements)
+        if currency_ok and _cc["status"] == "mixed":
+            result["errors"].append(
+                f"financials_currency_mixed: gross-profit identity violated "
+                f"(implied FX ~{_cc['implied_fx']} on {len(_cc['mixed_rows'])} "
+                f"rows) — the money fields of a row are not all in the currency "
+                f"of its label; per-share/FCF math would be garbage."
+            )
+            result["fx_failure_reason"] = "financials_currency_mixed"
+            result["fcf_per_share"] = None
+            result["ttm_fcf"] = None
+            result["fcf_source"] = None
+            result["fcf_selection_reason"] = FCF_SELECTION_REASON_BOTH_INVALID_NULL
+            _reason_origin = "gate"
+            result["fcf_divergence_pct"] = None
+            currency_ok = False
+
         if currency_ok and explicit_bad_any is not None:
             # DL3c §3.2 — three-state currency gate. Pre-DL3c this branch
             # unconditionally fail-closed on any non-USD; v1 adds the
             # supported-currency conversion path.
             #
             # `currency_ok and` (codex-review HIGH): a prior fail-close
-            # (financials_currency_mixed at L272-285, or
-            # adr_ratio_correction_required at L291-305) already set
+            # (adr_ratio_correction_required or
+            # financials_currency_mixed, above) already set
             # currency_ok=False. Those fail-closes are TERMINAL — the per-share
             # output is garbage regardless of FX, so we must NOT enter the FX-
             # conversion branch and attach a usd_converted cert on top of an
@@ -932,13 +933,13 @@ def extract_fcf_inputs(
                 result["ttm_fcf"] = None
                 result["fcf_source"] = None
                 result["fcf_selection_reason"] = FCF_SELECTION_REASON_SHARES_UNAVAILABLE
-            elif (_basis := share_basis_verdict(
-                    price_data.get("splits") if isinstance(price_data, dict) else None,
-                    shares_row_period))[0] != "ok":
+            elif (_basis := share_count_verdict(
+                    price_data, shares_row_period))[0] != "ok":
                 # Share-basis gate (plan 2026-11-12, loop-20261111 ISS-081):
                 # a split after this share count's date leaves TTM FCF /
                 # shares on the old basis against a split-adjusted price
-                # (probe: FCF/share 8.0 -> 16.0, status ok). Same field
+                # (probe: FCF/share 8.0 -> 16.0, status ok). A count that is
+                # not the whole company overstates it the same way. Same field
                 # writes as shares_unavailable, so reverse DCF skips as today.
                 result["errors"].append(_basis[1])
                 result["fcf_per_share"] = None
@@ -1200,6 +1201,12 @@ def extract_fcf_inputs(
                 wacc = clamped
             if wacc is not None:
                 result["discount_rate"] = round(wacc, 4)
+                if beta < 0.6:
+                    at_market = max(0.05, min(0.25, risk_free + erp))
+                    result["warnings"].append(
+                        f"low beta {beta}: the discount rate used is {wacc:.4f}, against "
+                        f"{at_market:.4f} at the market beta of 1.0. A low rate raises every "
+                        f"value discounted with it.")
                 result["discount_rate_tag"] = (
                     "[Calc: CAPM cost of equity = risk_free + beta * ERP, "
                     "sanity-clamped [0.05, 0.25]]"

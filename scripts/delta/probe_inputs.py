@@ -32,8 +32,8 @@ Design contract (spec §6.1, §7.2):
 
 - **Canonical classifier health**: `build_events_reuse_inputs` and
   `build_bq_tier_inputs` both consume classifier output via
-  `materiality.validate_classifier_output`, which enforces the 3-part
-  `input_healthy` check. Never subset the health contract inline.
+  `materiality.load_classifier`, which checks the output's health AND that
+  its news window was covered and read whole. Never subset it inline.
 
 - **Catalyst surrogate at probe time** (spec §7.2 Gate 3): since
   events.json doesn't exist yet when we're deciding whether to reuse
@@ -47,7 +47,7 @@ Design contract (spec §6.1, §7.2):
 
 - **Anchor extracted ONCE before mutation**: `build_events_reuse_inputs`
   also returns the canonical anchor string so the orchestrator can
-  thread it through Step 4 reuse_meta stamping without re-deriving
+  thread it through Step 3 reuse_meta stamping without re-deriving
   from an already-mutated document.
 """
 
@@ -61,7 +61,7 @@ from pathlib import Path
 from typing import Any, Optional, Tuple
 
 from scripts.delta.calendar import today_et
-from scripts.delta.materiality import validate_classifier_output
+from scripts.delta.materiality import load_classifier
 from scripts.delta.probe import (
     BQTierInputs,
     EventsReuseInputs,
@@ -101,48 +101,38 @@ def _read_json_status(path: Path) -> Tuple[Any, bool]:
         return {}, False
 
 
-def _estimates_changed(report_dir: Path, prior_dir: Optional[Path]) -> bool:
-    """Estimates-hash gate, shared by BQ tier + events reuse (ONE impl, not two
-    — producer-consumer rule #3). Returns True (conservative: forces a fresh /
-    partial / rerun decision) when there is no prior, OR when EITHER side's
-    `06_analyst_estimates.json` is unreadable/malformed — a read failure must
-    not masquerade as "unchanged". A valid-but-empty estimates document is NOT
-    a failure: it hashes normally, so a real no-estimates state does not
-    spuriously trigger.
-    """
-    if prior_dir is None:
-        return True  # no prior → force fresh
-    cur_est, cur_ok = _read_json_status(report_dir / "data" / "06_analyst_estimates.json")
-    prior_est, prior_ok = _read_json_status(prior_dir / "data" / "06_analyst_estimates.json")
-    if not cur_ok or not prior_ok:
-        return True  # read/parse failure on a required artifact → conservative
-    if not isinstance(cur_est, dict) or not isinstance(prior_est, dict):
-        # Valid JSON but wrong top-level shape (e.g. `[]` or `"error"`): a schema
-        # failure, NOT a no-signal. hash_estimates() normalizes a non-dict to
-        # all-null fields, so a wrong-shape doc would otherwise hash-equal `{}`
-        # or another wrong-shape doc and read as "unchanged" → conservative.
-        return True
-    return hash_estimates(cur_est) != hash_estimates(prior_est)
+def _estimates_hash(run_dir: Path) -> Optional[str]:
+    """The hash of a run's estimates, or None when nobody can tell: the file is
+    unreadable, or valid JSON of the wrong shape (`[]`, `"error"`), which
+    `hash_estimates` would hash like `{}`. A valid-but-empty document is NOT a
+    failure: it hashes normally, so a real no-estimates state does not
+    spuriously trigger."""
+    doc, ok = _read_json_status(run_dir / "data" / "06_analyst_estimates.json")
+    return hash_estimates(doc) if ok and isinstance(doc, dict) else None
+
+
+def _estimates_changed(current: Optional[str], prior: Optional[str]) -> bool:
+    """Estimates gate, shared by BQ tier + events reuse (ONE impl, not two —
+    producer-consumer rule #3). An unknown side counts as changed: a read
+    failure must not masquerade as "unchanged"."""
+    return current is None or prior is None or current != prior
 
 
 def _load_classifier(classifier_path: Optional[Path]):
-    """Return (material_count, healthy, material_list). Fail-open on
-    any schema issue → (999, False, []).
+    """Return (material_count, healthy, material_list).
 
-    Must catch TypeError too: validate_classifier_output runs
-    int(raw[...]) / list(raw[...]) which raise TypeError on shape
-    drift (e.g. raw["material_list"] is a dict, not a list). Without
-    this catch the probe flow crashes instead of falling open.
+    Anything `materiality.load_classifier` refuses — absent, malformed or
+    unhealthy output, or a news window that was not read whole — fails open
+    to (999, False, []), and stderr says why.
     """
-    if classifier_path is None or not classifier_path.exists():
+    if classifier_path is None:
         return CLASSIFIER_FAILOPEN_MATERIAL_COUNT, False, []
     try:
-        raw = json.loads(classifier_path.read_text(encoding="utf-8"))
-        cls = validate_classifier_output(raw)
-    except (ValueError, TypeError, json.JSONDecodeError, OSError):
+        cls = load_classifier(classifier_path)
+    except ValueError as e:
+        print(f"[WARN] delta.probe: treating news as unknown, so this run "
+              f"re-analyses: {e}", file=_sys.stderr)
         return CLASSIFIER_FAILOPEN_MATERIAL_COUNT, False, []
-    if not cls.input_healthy:
-        return CLASSIFIER_FAILOPEN_MATERIAL_COUNT, False, cls.material_list
     # `material_count: 0` beside `sources_with_content: 0` is NOT "a quiet
     # week": every article in the batch arrived with an empty body, so the
     # file's evidence contribution to every downstream agent is zero. The field
@@ -165,16 +155,9 @@ def _load_classifier(classifier_path: Optional[Path]):
     # one feed and gating there forced every BQ probe to `partial` forever
     # (#6, 2026-04-19 MU smoke). Only the silence is fixed.
     #
-    # If that is ever revisited, MACHINE-DERIVE THIS FIELD FIRST. Both counts
-    # are the classifier's own report: `validate_classifier_output` checks only
-    # that they reconcile against each other
-    # (material + low_signal + excluded == total), never against the article
-    # list, so a self-consistent mis-report is accepted. That is tolerable
-    # TODAY because neither is decision-bearing — `total_articles` gates only
-    # `input_healthy > 0`, whose harmful direction (under-report) fails OPEN to
-    # a rerun, and `sources_with_content` gates nothing. Gate on it and a
-    # number nothing verifies starts deciding whether a quarter's scores get
-    # recomputed.
+    # If that is ever revisited, MACHINE-DERIVE THIS FIELD FIRST: it is the
+    # classifier's own report and, unlike `total_articles` (checked against
+    # the window file), nothing verifies it.
     if cls.health.total_articles > 0 and cls.health.sources_with_content == 0:
         print(
             f"[WARN] delta.probe: news batch has sources_with_content 0 of "
@@ -287,21 +270,39 @@ def _statements_lag_reported_quarter(fin_period: Optional[str],
 
 def _reported_quarter_02_lacks(fin_period: Optional[str], cur_earn_period: Optional[str],
                                prior_earn_period: Optional[str]) -> bool:
-    """07 moved since the prior run (a dateless prior 07 counts as moved) AND
+    """07 moved from `prior_earn_period` (a dateless one counts as moved) AND
     sits a whole quarter past 02's latest statement period. The ONE predicate
     both the BQ tier and events Gate 6 use when 02 is unchanged."""
     return bool(cur_earn_period and cur_earn_period != prior_earn_period
                 and _statements_lag_reported_quarter(fin_period, cur_earn_period))
 
 
-def _new_quarter_since_prior(report_dir: Path, prior_dir: Optional[Path]) -> bool:
-    """True when a new fiscal quarter was reported since the prior thesis run,
+def events_written_from(run_dir: Path) -> dict:
+    """What identifies the data that an events analysis in `run_dir` reads.
+
+    Kept in the events.json it produces (`meta.written_from`), because the
+    directory cannot answer later: a /score-business of the same day, after the
+    thesis, replaces `data/` beside events that were written before it. A gate
+    that read that data found a new quarter "unchanged" and reused the events
+    from before the report."""
+    data = run_dir / "data"
+    return {
+        "estimates_hash": _estimates_hash(run_dir),
+        "statement_period": _latest_statement_period(
+            _read_json_or(data / "02_financial_data.json", {})),
+        "earnings_period": _latest_earnings_period(
+            _read_json_or(data / "07_earnings.json", {})),
+    }
+
+
+def _new_quarter_since(written_from: dict, now: dict) -> bool:
+    """True when a new fiscal quarter was reported since the events were written,
     judged by the SOURCE-STABLE 02 income-statement quarter-end `report_period`.
 
-    Events-reuse Gate 6. Keys off 02 — 07 earnings counts only through the
-    bounded exception at the end (`_reported_quarter_02_lacks`: 07 moved AND
-    sits more than STATEMENTS_LAG_DAYS past 02, i.e. the statements lag a
-    reported quarter). Compares the current run against the prior THESIS run.
+    Events-reuse Gate 6. Both sides are `events_written_from` records. Keys off
+    02 — 07 earnings counts only through the bounded exception at the end
+    (`_reported_quarter_02_lacks`: 07 moved AND sits more than
+    STATEMENTS_LAG_DAYS past 02, i.e. the statements lag a reported quarter).
 
     **Why 02-only (CRDO 2026-05-28 source-drift fix).** 07_earnings.report_period
     is NOT source-stable: Financial Datasets emits the fiscal quarter-END date,
@@ -325,28 +326,32 @@ def _new_quarter_since_prior(report_dir: Path, prior_dir: Optional[Path]) -> boo
     we must not reuse stale pre-print events on un-inspectable current data.
     (codex-review 2026-05-29 convergent finding.)
 
-    **Baseline = prior_thesis_dir (most recent prior thesis run), not the events
-    anchor.** Known bounded limitation: a stale pre-print events chain created
-    BEFORE Gate 6 existed is not repaired by comparing against that run — but the
-    7-day ceiling (Gate 5) forces a fresh re-anchor within ≤7 days, so such
-    chains self-heal, and going forward no new stale chains form.
+    A record that is absent (events written before 2026-12-25) reads the same
+    way: unknown, so rerun. Each ticker pays that until its first session with a
+    record is the prior one: one analysis per run of that first session.
     """
-    if prior_dir is None:
-        return False  # no prior → schema gate ("" != "8.0") already forces rerun
-    cur_fin = _read_json_or(report_dir / "data" / "02_financial_data.json", {})
-    prior_fin = _read_json_or(prior_dir / "data" / "02_financial_data.json", {})
-    cur_fp, prior_fp = _latest_statement_period(cur_fin), _latest_statement_period(prior_fin)
+    cur_fp, prior_fp = now["statement_period"], written_from.get("statement_period")
     if cur_fp is None or prior_fp is None:
         return True  # fail-closed-to-rerun: can't establish the authoritative 02 period
     if cur_fp != prior_fp:
         return True
     # 02 unchanged: 07 is drift-prone, so it counts only when it changed AND
     # sits a whole quarter past the statements (a reported quarter 02 lacks).
-    cur_ep = _latest_earnings_period(
-        _read_json_or(report_dir / "data" / "07_earnings.json", {}))
-    prior_ep = _latest_earnings_period(
-        _read_json_or(prior_dir / "data" / "07_earnings.json", {}))
-    return _reported_quarter_02_lacks(cur_fp, cur_ep, prior_ep)
+    return _reported_quarter_02_lacks(
+        cur_fp, now["earnings_period"], written_from.get("earnings_period"))
+
+
+def changed_since_written(events: dict, report_dir: Path) -> Tuple[bool, bool]:
+    """(estimates changed, new quarter reported): today's data against what
+    `events` were written from, never against the data beside them, which a
+    later run of that day can have replaced."""
+    meta = events.get("meta")
+    written_from = meta.get("written_from") if isinstance(meta, dict) else None
+    if not isinstance(written_from, dict):
+        written_from = {}
+    now = events_written_from(report_dir)
+    return (_estimates_changed(now["estimates_hash"], written_from.get("estimates_hash")),
+            _new_quarter_since(written_from, now))
 
 
 def build_bq_tier_inputs(
@@ -469,9 +474,10 @@ def build_bq_tier_inputs(
 
     # Estimates hash — fail-open-to-changed on an unreadable required artifact
     # (a read failure must not masquerade as "unchanged"); see _estimates_changed.
-    estimates_hash_changed = _estimates_changed(report_dir, prior_dir)
+    estimates_hash_changed = prior_dir is None or _estimates_changed(
+        _estimates_hash(report_dir), _estimates_hash(prior_dir))
 
-    # Classifier material count (3-part health check)
+    # Classifier material count (materiality.load_classifier)
     material_count, _healthy, _material_list = _load_classifier(classifier_output_path)
 
     # ONE implementation, shared with classify() — see portfolio_classify.
@@ -481,7 +487,7 @@ def build_bq_tier_inputs(
     # "what is the most recent state" — it is "would a no_op/partial copy
     # scores from a degraded run?" Those differ, because the copy SOURCE is
     # always `PRIOR_DIR` = `find-latest-prior`, which EXCLUDES today
-    # (score-business/SKILL.md:246-262), never "the most recent".
+    # (`skill_step.prior_run`), never "the most recent".
     #
     # A most-recent-wins ternary gets the recovery day wrong: yesterday
     # degraded, today re-run to `full` and rewritten clean, then a SECOND
@@ -533,6 +539,15 @@ def build_bq_tier_inputs(
     )
 
 
+def _unsearched(events: dict) -> bool:
+    """True when the events agent recorded a question that no search answered:
+    `net_macro_bias: "unknown"` or a null `recent_changes`."""
+    macro, signals = events.get("macro_context"), events.get("signals")
+    analyst = signals.get("analyst_sentiment") if isinstance(signals, dict) else None
+    return ((isinstance(macro, dict) and macro.get("net_macro_bias") == "unknown")
+            or (isinstance(analyst, dict) and analyst.get("recent_changes", ()) is None))
+
+
 def build_events_reuse_inputs(
     report_dir: Path,
     prior_thesis_dir: Optional[Path],
@@ -544,7 +559,7 @@ def build_events_reuse_inputs(
 
     The anchor is extracted BEFORE any mutation of prior events.json
     (spec §7.5 anchor-preserving rule). Orchestrator must thread the returned anchor
-    through Step 4 reuse_meta stamping — do NOT re-derive from the
+    through Step 3 reuse_meta stamping — do NOT re-derive from the
     already-mutated document.
 
     Returns (inputs, anchor):
@@ -559,10 +574,6 @@ def build_events_reuse_inputs(
     anchor: Optional[str] = None
     if prior_events_path is not None and prior_events_path.exists():
         anchor = read_prior_events_run_date(prior_events_path)
-
-    # Gate 2: estimates hash — shared with BQ tier; fail-open-to-changed on an
-    # unreadable required artifact (read failure must not read as "unchanged").
-    estimates_hash_changed = _estimates_changed(report_dir, prior_thesis_dir)
 
     # Classifier
     material_count, healthy, material_list = _load_classifier(classifier_output_path)
@@ -591,15 +602,17 @@ def build_events_reuse_inputs(
         prior_doc = _read_json_or(prior_events_path, {})
         if not isinstance(prior_doc, dict):
             prior_doc = {}  # schema "" -> the schema gate forces a rerun (ISS-008)
-        prior_catalysts = prior_doc.get("catalyst_calendar") or []
-        schema_version = (
-            prior_doc.get("meta", {}).get("output_version", "")
-            if isinstance(prior_doc.get("meta"), dict)
-            else ""
-        )
     else:
-        prior_catalysts = []
-        schema_version = ""
+        prior_doc = {}
+    unsearched = _unsearched(prior_doc)
+    prior_catalysts = prior_doc.get("catalyst_calendar") or []
+    prior_meta = prior_doc.get("meta") if isinstance(prior_doc.get("meta"), dict) else {}
+    schema_version = prior_meta.get("output_version", "")
+
+    # Gates 2 and 6. The second is the earnings-recency hole that wrongly reused
+    # MRVL's pre-print events on 2026-05-29. Mirrors decide_bq_tier.
+    estimates_hash_changed, new_quarter_reported = changed_since_written(
+        prior_doc, report_dir)
 
     new_catalysts_in_window = diff_catalysts_in_window(
         cur_catalysts, prior_catalysts, today_et(), window_days=window_days
@@ -617,11 +630,6 @@ def build_events_reuse_inputs(
     else:
         days_since_last_events_run = 999
 
-    # Gate 6: a new fiscal quarter reported since the prior thesis run (the
-    # earnings-recency hole that wrongly reused MRVL's pre-print events on
-    # 2026-05-29). Compared against prior_thesis_dir, mirroring decide_bq_tier.
-    new_quarter_reported = _new_quarter_since_prior(report_dir, prior_thesis_dir)
-
     inputs = EventsReuseInputs(
         classifier_material_count=material_count,
         classifier_input_healthy=healthy,
@@ -631,5 +639,6 @@ def build_events_reuse_inputs(
         days_since_last_events_run=days_since_last_events_run,
         user_force_refresh=user_force_refresh,
         new_quarter_reported=new_quarter_reported,
+        unsearched=unsearched,
     )
     return inputs, anchor

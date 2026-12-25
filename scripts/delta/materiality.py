@@ -9,7 +9,9 @@ the pure-Python pre/post-processing so the orchestration layer is thin.
 from __future__ import annotations
 
 import datetime
+import json
 from dataclasses import dataclass
+from pathlib import Path
 from typing import List
 
 
@@ -98,17 +100,15 @@ def prepare_classifier_input(
     prompt judges `fetch_timestamp_today` against (feedback 2026-08-29
     monitor ④ — judged against the CALENDAR day it is necessarily false on
     every non-trading day, which fail-opened the events gate on a weekend
-    batch with no new article in it). Defaults to the current session; the
-    two SKILL dispatch paths pass their run directory's own date, and this
-    parameter lets a caller do the same.
+    batch with no new article in it). Defaults to the current session;
+    `news_window.build` passes the run directory's own date.
 
     `fetch_timestamp` is the OTHER half of that comparison — the news fetch's
     own instant (`00_validation.json:validated_at`). The classifier cannot
     observe it: `03_company_news.json` carries only `{company, news}`. It is
     passed through verbatim, `None` included, because unknown freshness must
     reach the classifier AS unknown; the prompt then reports `false`, which
-    fails toward re-analysis. Both SKILL dispatch paths supply it, so this
-    parameter keeps the two paths on ONE contract (producer-consumer §4).
+    fails toward re-analysis. `news_window.build` supplies it for both legs.
 
     Probe 4E: the window was strict (`>`), but timestamps are truncated to
     dates — an article published later ON the prior run's own date (e.g. a
@@ -261,23 +261,47 @@ def validate_classifier_output(raw: dict) -> ClassifierOutput:
     )
 
 
-def classify_news(
-    articles: List[dict],
-    since_date: str,
-    llm_runner,  # Callable[[str, dict], dict]
-    session_date: str | None = None,
-    fetch_timestamp: str | None = None,
-) -> ClassifierOutput:
-    """Spec-mandated API (§6.3/§9): pre-process articles, dispatch the
-    classifier prompt via `llm_runner(prompt_path, context)`, validate
-    the result, return a ClassifierOutput.
+# One window file per classifier leg, written by `scripts.delta.news_window`
+# beside the leg's classifier output.
+WINDOW_FILES = {"bq": ".news_window.json", "thesis": ".news_window.thesis.json"}
 
-    `llm_runner` is dependency-injected: in production it's the agent-
-    dispatch callable from the orchestrating SKILL.md; in unit tests
-    it's a stub that returns a canned dict. This keeps the wrapper
-    testable without mocking the entire Task harness.
+
+def load_window(path) -> dict:
+    """A news window file, or ValueError naming what is wrong with it."""
+    try:
+        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+        datetime.date.fromisoformat(doc["since_date"])
+        ok = (type(doc["covered"]) is bool and isinstance(doc["gaps"], list)
+              and isinstance(doc["articles"], list)
+              and all(isinstance(a, dict) for a in doc["articles"]))
+    except (OSError, KeyError, TypeError) as e:
+        raise ValueError(f"no usable news window: {e!r}") from e
+    if not ok:
+        raise ValueError("no usable news window: malformed covered, gaps or articles")
+    return doc
+
+
+def load_classifier(path) -> ClassifierOutput:
+    """The classifier output, or ValueError saying why it proves nothing.
+
+    The ONE gate between a classifier's counts and any decision that rests on
+    them. `material_count: 0` means "no news" only if the classifier read a
+    window that was complete, and classified every article in it.
     """
-    context = prepare_classifier_input(articles, since_date, session_date,
-                                       fetch_timestamp)
-    raw = llm_runner("prompts/delta/classify-news.md", context)
-    return validate_classifier_output(raw)
+    path = Path(path)
+    window_path = path.with_name(path.name.replace(".classifier_output", ".news_window"))
+    try:
+        out = validate_classifier_output(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, KeyError, TypeError) as e:
+        raise ValueError(f"no usable classifier output: {e!r}") from e
+    window = load_window(window_path)
+    given = len(window["articles"])
+    if not out.input_healthy:
+        raise ValueError("classifier input unhealthy (stale fetch or no articles)")
+    if not window["covered"]:
+        raise ValueError(f"news window not covered: {window['gaps']}")
+    if out.health.excluded_count or out.health.total_articles != given:
+        raise ValueError(
+            f"classifier skipped articles: given {given}, reports "
+            f"{out.health.total_articles} with {out.health.excluded_count} excluded")
+    return out

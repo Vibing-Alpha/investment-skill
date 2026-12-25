@@ -1,7 +1,7 @@
 """Typed contract for `strategy.compiled.yaml`.
 
 Produced by the portfolio skill's compile stage (see
-.claude/skills/portfolio/SKILL.md §Step 1); consumed by scripts.validate
+.claude/skills/portfolio/SKILL.md Step 2); consumed by scripts.validate
 and scripts.portfolio_log. The compile step already coerces raw-percent
 inputs (e.g. 35) to decimal fractions (0.35) via
 cli_utils.normalize_percent_fraction — this schema is the belt-and-

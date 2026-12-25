@@ -33,7 +33,8 @@ and whether the weight of evidence leans positive or negative.
   a print's release date is `announcement_date` when present, `report_period`
   its fiscal quarter end
 - `data/09_macro_rates.json` — interest rate environment
-- WebSearch: 1-2 targeted queries (see Macro Context below)
+- WebSearch: the macro backdrop (1-2 queries, see Macro Context below),
+  catalysts and rating changes the files lack
 
 ## WebSearch preflight & source binding (hard gate)
 
@@ -43,10 +44,15 @@ This analysis's methodology REQUIRES current external information
 1. **Preflight — run FIRST.** Before producing any analysis content,
    execute ONE real WebSearch tool call (e.g.
    `"[TICKER] stock news {CURRENT_YEAR}"`). If the WebSearch tool is
-   unavailable on this host or the call errors: STOP and report exactly
+   unavailable on this host or the call errors for any reason but a spent
+   search budget: STOP and report exactly
    `cannot complete: host lacks WebSearch`. Never fall back to model
    memory, and never emit a `[WebSearch: ...]` tag without a real search
    result behind it.
+   When a call is refused because the search budget is spent, and a query that
+   can change a catalyst, a signal or the macro bias has not run yet: STOP and report
+   `cannot complete: WebSearch budget used up`, then the host's refusal text.
+   Otherwise finish, and name the open questions as rule 3 says.
 2. **Bound tag form.** Every WebSearch-sourced claim must bind
    outlet + url + access-date:
    `[WebSearch: <outlet>, <url>, accessed <YYYY-MM-DD>]` — the url is the
@@ -56,6 +62,13 @@ This analysis's methodology REQUIRES current external information
    validator and abort the run. A `[WebSearch: ...]` tag carried forward
    from the BQ layer keeps its original binding — never strip the
    url/access-date when copying.
+3. **Search cap.** At most 20 WebSearch calls in total. All agents of a turn
+   share one budget, so what you spend here is taken from the next agent. Run
+   first the queries whose answer can change a catalyst, a signal or the macro
+   bias; name each question you did not get to in the text field it bears on
+   (`context`, `summary`, `notable_changes`), and leave an input it would have
+   settled `unknown`, or the value its section sets for no evidence where the
+   field has no `unknown`.
 
 ## Process
 
@@ -75,7 +88,9 @@ the macro environment is a headwind or tailwind, not a full economic outlook.
 Output:
 - `headline_factors`: each with factor name, `impact_on_stock` (tailwind /
   headwind / neutral), `magnitude` (high / moderate / low), and source tag
-- `net_macro_bias`: tailwind / mixed / headwind
+- `net_macro_bias`: tailwind / mixed / headwind, or `unknown` when no search
+  answered the macro question (never `mixed`: that is a reading)
+- `summary`: one sentence; also names a macro question no search answered
 
 ### 2. Catalyst Calendar (enrich from BQ layer)
 
@@ -104,8 +119,9 @@ Filtering rules:
   WebSearch finds a newer announced date. Cite `[API: 06_analyst_estimates,
   fiscal_period quarter-end]` only as a quarter-end corroboration, never as the
   date's source, and never tag a forward date `[API: 07_earnings]`. Mark
-  `date_precision` `confirmed` only for an IR/exchange-published date; a generic
-  calendar estimate is `estimated`.
+  `date_precision` `confirmed` only for a date published by the issuer, the
+  exchange, or the authority that decides the event (a court's own calendar); a
+  generic calendar estimate is `estimated`.
 - Preserve `date_precision` from the BQ layer (confirmed / estimated /
   approximate). For new catalysts, set precision honestly based on your source.
   A window is a CALENDAR period, because pruning reads it as one: convert a
@@ -131,27 +147,27 @@ category produces a net direction and supporting evidence.
 Classify the net insider direction over the trailing 6 months.
 - `buying`: net purchases dominate — management is putting money in
 - `selling`: net sales dominate — but distinguish informational from routine
-- `neutral`: feed PRESENT (has `summary`/`trades`) but balanced / no meaningful activity
+- `neutral`: the 6 months are whole (below) and balanced, or hold no purchase or sale
 - `unknown`: file carries NEITHER `summary` NOR `trades` (e.g. `{"currency": ...}`
-  only) or the fetch failed. This is ABSENCE of signal, NOT a neutral reading;
-  common on foreign ADRs. Tag `[API: 04_insider_data]` with summary "feed
-  unavailable". `unknown` MUST NOT tilt the Overall Event Bias (§5).
-  (A PRESENT `summary` reporting no recent activity — even with `trades: []` —
-  is `neutral`, not `unknown`.)
+  only), the fetch failed, or the 6 months are not whole. This is ABSENCE of signal, NOT a neutral reading;
+  common on foreign ADRs. Tag `[API: 04_insider_data]`. Write the summary "feed
+  unavailable" for the first two only; for a window that is not whole, name the
+  span the rows cover. `unknown` MUST NOT tilt the Overall Event Bias (§5).
 
-**Classify only the window you actually have.** `summary` totals every
-returned row, and the rows are not a 6-month window: `coverage` gives the
-dates they span. Count only rows whose `transaction_date` falls in the
-trailing 6 months. If `coverage.earliest_transaction_date` is missing or
-inside that window and the feed may hold more rows (`coverage.truncated` is set, or
-`rows_returned` equals `rows_requested`), the 6-month direction is `unknown`:
-report the direction of the span you do have in the evidence, with its
-dates, and do not let it tilt the Overall Event Bias. A row without a valid
-`transaction_date` cannot be placed in the window: if counting any of the
-undated rows, alone or together, could change the direction, the 6-month
-direction is `unknown`. A file with trades but no `coverage` block predates
-paging, so nothing says how far back the feed reached: if its earliest dated
-trade is inside the window, the 6-month direction is `unknown`.
+**The totals are the direction, when they cover the window.** When
+`coverage.six_months_complete` is `true`, `summary` is the net of the trailing
+6 months: take the direction from it, not from the rows (`trades` holds only the
+newest 50). When it is `false` or absent, the 6-month direction is `unknown`: the
+feed stopped short of the window, or a trade in it has no type, date or share count.
+Report the direction of the span you do have in the evidence, with its dates, and
+do not let it tilt the Overall Event Bias. Sales of the window that you verified as
+10b5-1 planned (next paragraphs) come off `total_shares_sold` before you read the
+direction.
+
+**`plan_purchase_count` is not buying by choice.** It counts purchases that 10 or
+more people made on one date at one price, an employee plan or a share offering,
+and `buy_count` and `net_shares` leave them out. If counting them would turn the
+net sale into a net purchase, the direction is `neutral`, not `selling`.
 
 **10b5-1 planned sales are neutral, not negative.** These are pre-scheduled
 diversification plans and carry no informational content about management's
@@ -247,7 +263,9 @@ Extract:
   `target_range`.
 - Recent rating changes — if the API data does not include individual firm
   actions, use 1 WebSearch query: `"[TICKER] analyst upgrade downgrade
-  {CURRENT_YEAR}"` to find recent changes
+  {CURRENT_YEAR}"` to find recent changes. `recent_changes`: `[]` means
+  searched and none found; when no search ran, write `null` and say so in
+  `summary`
 
 Report the analyst target range as raw data only (low / median / high). Do
 NOT derive or editorialize ANY price-relative or return figure — "% upside /
@@ -286,7 +304,8 @@ Synthesize all four sections into a single directional assessment:
   analyst upgrades — signals are aligned and favorable
 - `moderately_positive`: most signals lean positive but with some mixed inputs
 - `neutral`: the AVAILABLE signals are balanced. Count only signals actually
-  present — `unknown` inputs (unavailable feeds, §3) are EXCLUDED from the tally,
+  present — `unknown` inputs (an unavailable feed, §3; `net_macro_bias`, §1) and
+  `recent_changes: null` are EXCLUDED from the tally,
   never counted as neutral votes. When too few signals are available to call a
   direction, reflect that in low `confidence` (below) + name the missing feeds;
   do NOT manufacture a neutral bias out of absent data. (Fallback: if ZERO
@@ -369,6 +388,7 @@ fresh-generation date across a chain of reuses.
     "headline_factors": [
       {"factor": "Fed rate cuts", "impact_on_stock": "tailwind", "magnitude": "moderate", "source": "[WebSearch: Fed minutes, https://www.federalreserve.gov/<page>, accessed <YYYY-MM-DD>]"}
     ],
+    "summary": "Rate cuts help; tariffs on imported parts offset part of it",
     "net_macro_bias": "mixed"
   },
   "catalyst_calendar": [
@@ -395,6 +415,7 @@ fresh-generation date across a chain of reuses.
     },
     "analyst_sentiment": {
       "consensus_rating": "Overweight",
+      "summary": "One upgrade in 90 days (Morgan Stanley, target 195)",
       "recent_changes": [
         {"firm": "Morgan Stanley", "action": "upgrade", "target": 195, "date": "<YYYY-MM-DD>"}
       ],

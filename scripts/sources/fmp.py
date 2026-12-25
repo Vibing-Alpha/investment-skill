@@ -5,6 +5,7 @@ fmp_api_key as an explicit parameter (no module-level global).
 """
 
 import re
+import json
 import sys
 import urllib.parse
 import datetime as _dt
@@ -27,7 +28,7 @@ from scripts.sources.api_shapes import (
     validate_api_shape, FMP_FILING_LIST_SHAPE, ShapeError,
     _is_valid_yyyy_mm_dd,
     FMP_STATEMENT_SHAPE, FMP_ANALYST_EST_SHAPE, FMP_EARN_SURPRISE_SHAPE,
-    FMP_SEGMENT_SHAPE,
+    FMP_SEGMENT_SHAPE, FMP_INSIDER_SHAPE,
 )
 # ISS-220 SF-C (Loop32 cycle 2): _is_valid_yyyy_mm_dd promoted to
 # api_shapes (single source of truth + single regex compile shared
@@ -1812,3 +1813,145 @@ _ETF_INFO_NUMERIC_FIELDS = frozenset({
     "expenseRatio", "assetsUnderManagement", "avgVolume", "nav",
     "holdingsCount", "navCurrency",
 })
+
+
+_FMP_INSIDER_PAGE = 100
+_FMP_INSIDER_MAX_PAGES = 20     # CRWD, the busiest measured, needs 16 (27 s)
+# Form 4 code -> the wording of the FDS feed, whose readers go by it. A code
+# that is not here keeps FMP's own wording, which is never an open-market one.
+_INSIDER_TYPE_BY_CODE = {
+    "P": "Open market purchase",
+    "S": "Open market sale",
+    "A": "Company grant or award",
+    "M": "Option exercise or derivative conversion",
+    "G": "Gift",
+    "F": "Tax or exercise-price share withholding",
+    "C": "Conversion of a derivative security",
+    "J": "Other insider transaction",
+    "D": "Disposition back to the company",
+}
+
+
+def _convert_fmp_insider_row(ticker: str, r: Dict) -> Dict:
+    """One FMP insider row under the names of the FDS feed."""
+    kind = r["transactionType"].strip()
+    code = kind.split("-")[0]
+    kind = _INSIDER_TYPE_BY_CODE.get(code, kind)
+    # A "sale" that is an acquisition (TWST 2026-11-12, 20,429 shares) is
+    # neither a sale nor a purchase.
+    if (code, r.get("acquisitionOrDisposition")) in (("S", "A"), ("P", "D")):
+        kind = "Other insider transaction"
+    shares, price = r.get("securitiesTransacted"), r.get("price")
+    value = None
+    if all(isinstance(v, (int, float)) and not isinstance(v, bool)
+           for v in (shares, price)) and price:
+        value = shares * price
+    return {
+        "ticker": ticker,
+        "name": r.get("reportingName"),
+        "title": r.get("typeOfOwner"),
+        "filing_date": r["filingDate"],
+        "form_type": r.get("formType"),
+        "transaction_date": r.get("transactionDate"),
+        "transaction_type": kind,
+        "transaction_code": code,
+        "transaction_shares": shares,
+        "transaction_price_per_share": price,
+        "transaction_value": value,
+        "shares_owned_after_transaction": r.get("securitiesOwned"),
+        "security_title": r.get("securityName"),
+    }
+
+
+def fetch_insider_from_fmp(ticker: str, *, as_of: str,
+                           fmp_api_key: str = "") -> AdapterResult:
+    """Every insider filing since six months before `as_of`, in the shape of
+    `financial_datasets.fetch_insider_data`.
+
+    FMP serves 100 rows a page, FDS 10: a six-month window that takes FDS 90 s
+    and more takes 1-16 calls here. A page that fails, or repeats a row, fails
+    the fetch: the caller then has FDS, and a net of part of the pages is what
+    this exists to stop.
+    """
+    from scripts.sources.financial_datasets import (
+        _identity_mismatch, filings_pass, insider_payload, insider_window_start,
+    )
+    src = "fmp.fetch_insider_from_fmp"
+    if not fmp_api_key:
+        return AdapterResult.failed(code=ErrorCode.UNAUTHORIZED,
+                                    detail="fmp_api_key not provided", source=src)
+    rows: List[Dict] = []
+    held: set = set()
+    reached = short = False
+    try:
+        start = insider_window_start(as_of)
+        for page in range(_FMP_INSIDER_MAX_PAGES):
+            # FMP writes a share class with "-": `BRK.B` answers an empty list.
+            chunk = _fmp_fetch_stable_list(
+                "insider-trading/search",
+                {"symbol": ticker.replace(".", "-"), "page": page,
+                 "limit": _FMP_INSIDER_PAGE}, fmp_api_key)
+            v = validate_api_shape(chunk, FMP_INSIDER_SHAPE) if chunk else None
+            if v is not None and not v.ok:
+                return AdapterResult.failed_from_shape(v, source=src)
+            other = next((r["symbol"] for r in chunk
+                          if _identity_mismatch(r["symbol"], ticker)), None)
+            if other is not None:
+                return AdapterResult.failed(
+                    code=ErrorCode.SHAPE_MISMATCH,
+                    detail=(f"response identity mismatch: requested {ticker}, "
+                            f"FMP insider row carries {other}"),
+                    source=src, retryable=False)
+            # Pages of under 100 rows skip what lies between them.
+            if short and chunk:
+                return AdapterResult.failed(
+                    code=ErrorCode.UPSTREAM_ERROR,
+                    detail=f"FMP insider page {page} follows a page of under "
+                           f"{_FMP_INSIDER_PAGE} rows",
+                    source=src, retryable=True)
+            short = len(chunk) < _FMP_INSIDER_PAGE
+            keys = {json.dumps(r, sort_keys=True, default=str) for r in chunk}
+            if keys & held:
+                return AdapterResult.failed(
+                    code=ErrorCode.UPSTREAM_ERROR,
+                    detail=f"FMP insider page {page} repeats a row of an earlier page",
+                    source=src, retryable=True)
+            held |= keys
+            rows.extend(chunk)
+            reached = (not chunk
+                       or filings_pass([r["filingDate"] for r in rows], start))
+            if reached:
+                break
+
+        # A feed that ended over a year ago is not this company's: `MDA` answers
+        # with an issuer whose last filing is of 2004.
+        year_ago = insider_window_start(as_of, 12)
+        # A row with no type that moved 0 shares is a holding (Form 3).
+        trades = [_convert_fmp_insider_row(ticker, r) for r in rows
+                  if r["transactionType"].strip() or r.get("securitiesTransacted") != 0]
+        if not trades or max(t["filing_date"] for t in trades) < year_ago:
+            return AdapterResult.failed(
+                code=ErrorCode.NOT_FOUND,
+                detail=f"FMP has no insider trade for {ticker} filed since {year_ago}",
+                source=src, retryable=False)
+        data = insider_payload(
+            trades, as_of, source="fmp",
+            requested=_FMP_INSIDER_PAGE * _FMP_INSIDER_MAX_PAGES,
+            truncated=None if reached else "confirmed", reached=reached)
+        if not reached:
+            return AdapterResult.partial(
+                data=data, meta={"source_hint": "fmp_insider", "truncated": "confirmed"},
+                error=AdapterError(
+                    code=ErrorCode.UPSTREAM_ERROR,
+                    detail=(f"{_FMP_INSIDER_MAX_PAGES} pages do not reach {start}"),
+                    source=src, retryable=False))
+        return AdapterResult.passed(data=data, meta={"source_hint": "fmp_insider"})
+    except _FmpNonListError as se:
+        return AdapterResult.failed(code=ErrorCode.SHAPE_MISMATCH,
+                                    detail=str(se), source=src, retryable=False)
+    except Exception as e:  # noqa: BLE001 — routed through canonical mapper
+        from scripts.sources.adapter_result import _scrub_detail
+        variants = _fmp_redact_variants(fmp_api_key)
+        print(f"    FMP {src} fetch failed: {_scrub_detail(str(e), variants)}",
+              file=sys.stderr)
+        return adapter_error_from_exception(e, source=src, redact=variants)

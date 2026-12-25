@@ -20,6 +20,8 @@ from scripts.sources.fx_rates import (
 )
 from scripts.sources.adapter_result import AdapterResult, ErrorCode  # cycle-23: for _map_fx_fetch_error
 from scripts.schemas.fx_window import load_fx_window, FxWindow
+from scripts.schemas.quarter_window import (
+    _CUMULATIVE_PROBE_FIELD, NATIVE_PROBE_KEY)
 from scripts.schemas.errors import SchemaError                       # cycle-23 F-23-1 #4
 from scripts.fx_constants import FX_TWO_PATH_CARVE_OUT
 # cycle-20 agent extra-finding: _is_finite_number lives in scripts.extract_fcf:18.
@@ -48,7 +50,8 @@ def apply_fx_conversion(
     Side effect on success: rewrites consumer_fields in place on EVERY row
       whose report_period has FX coverage (cycle-8 F1). Tags row.currency =
       'USD' and stores row._pre_conversion_currency = detected_currency on
-      every converted row. Rows whose period is uncovered cause fail-close.
+      every converted row. A converted D&A also keeps its amount as filed
+      under NATIVE_PROBE_KEY. Rows whose period is uncovered cause fail-close.
 
     Ordering (cycle-8 + cycle-15 + cycle-16 revised; F1/F9/F-15-1/F-15-8 applied):
       1. Universe collection (Step 1) — gather all report_periods across 3 families
@@ -293,6 +296,9 @@ def apply_fx_conversion(
                 local_val = r.get(fld)
                 if not _is_finite_number(local_val):
                     continue  # None/NaN/Inf — leave for downstream handling
+                if fld == _CUMULATIVE_PROBE_FIELD:
+                    # The year-to-date ratio test needs one currency.
+                    r[NATIVE_PROBE_KEY] = local_val
                 usd_val = local_val * rate  # fx-conversion-ok: cert in caller
                 r[fld] = usd_val
         # Re-tag currency on rows of this family that had FX coverage —

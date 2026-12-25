@@ -1134,6 +1134,9 @@ def iter_aligned_quarter_windows(
 # `cumulative_check_ran: true` and no errors.
 
 _CUMULATIVE_PROBE_FIELD = "depreciation_and_amortization"
+# Where `scripts.fx_apply` keeps a cash-flow row's D&A as filed when it
+# converts the column to USD. In-memory only; never written to an artifact.
+NATIVE_PROBE_KEY = f"_native_{_CUMULATIVE_PROBE_FIELD}"
 # A fiscal-Qn YTD row carries ~n quarters of flows. Require the observed
 # ratio to be consistent with THAT quarter index rather than using one flat
 # ratio: measured across every trailing-4 window in the stored corpus, a
@@ -1207,7 +1210,16 @@ def attested_ytd_basis(window) -> Optional[str]:
     return None
 
 
-def _usable_q1_anchor(window) -> Optional[float]:
+def _probe_value(row: Mapping, fx_converted: bool) -> Optional[float]:
+    """The row's D&A for the ratio test, None when unusable. On a converted
+    window only the amount as filed is read: the column is USD at each
+    quarter's own rate, so its ratio moves with the rate (1.60x in yen reads
+    1.488x at 0.01 -> 0.0093; 1.40x reads 1.54x when the rate rises 10%)."""
+    value = row.get(NATIVE_PROBE_KEY if fx_converted else _CUMULATIVE_PROBE_FIELD)
+    return float(value) if _is_positive_finite(value) else None
+
+
+def _usable_q1_anchor(window, fx_converted: bool) -> Optional[float]:
     """Return the probe value of the window's fiscal-Q1 row when that probe
     is usable, else None.
 
@@ -1221,9 +1233,9 @@ def _usable_q1_anchor(window) -> Optional[float]:
         match = _FISCAL_PERIOD_RE.fullmatch(q.fiscal_period)
         if match is None or int(match.group(2)) != 1:
             continue
-        value = q.cash_flow_row.get(_CUMULATIVE_PROBE_FIELD)
-        if _is_positive_finite(value):
-            return float(value)
+        value = _probe_value(q.cash_flow_row, fx_converted)
+        if value is not None:
+            return value
     return None
 
 
@@ -1245,9 +1257,7 @@ def cumulative_detection_ran(window, *, fx_converted: bool = False) -> bool:
     rows = list(window or ())
     if attested_ytd_basis(rows) is not None:
         return True  # attested — no probe needed, and it is authoritative
-    if fx_converted:
-        return False  # ratio is not FX-invariant — see detect_cumulative_cash_flow
-    if _usable_q1_anchor(rows) is None:
+    if _usable_q1_anchor(rows, fx_converted) is None:
         return False
     for q in rows:
         match = _FISCAL_PERIOD_RE.fullmatch(q.fiscal_period)
@@ -1255,7 +1265,7 @@ def cumulative_detection_ran(window, *, fx_converted: bool = False) -> bool:
             return False
         if int(match.group(2)) == 1:
             continue  # the anchor itself, already verified usable
-        if not _is_positive_finite(q.cash_flow_row.get(_CUMULATIVE_PROBE_FIELD)):
+        if _probe_value(q.cash_flow_row, fx_converted) is None:
             return False  # a candidate row could not be examined
     return True
 
@@ -1335,12 +1345,11 @@ def detect_cumulative_cash_flow(window, *, fx_converted: bool = False) -> Option
         2025-Q2/Q3/Q4 = 200/300/400 (cumulative, standalone 100) beside a
         2026-Q1 of 500 is arithmetically identical to four standalone
         quarters growing linearly; no window-local test can separate them.
-      * The ratio is NOT FX-invariant, so a window whose rows were converted
-        by `scripts.fx_apply` (per-quarter historical rates) cannot be judged
-        here at all. Callers that convert must pass `fx_converted=True`; the
-        window is then reported un-checkable. This costs detection on non-USD
-        ADRs, which is the honest trade: the alternative is a verdict whose
-        error term is an FX move.
+      * The ratio is NOT FX-invariant, so on rows `scripts.fx_apply`
+        converted (per-quarter historical rates) only the amounts as filed,
+        which it keeps on the row, are judged. Callers that convert must pass
+        `fx_converted=True`; a row without its filed amount then leaves the
+        check un-run rather than judged on an FX move.
       * A ratio test has a false-negative band by construction. If the
         standalone run rate FALLS within the fiscal year, a cumulative row
         compresses toward its baseline and slips under the threshold: Q1=100
@@ -1382,28 +1391,18 @@ def detect_cumulative_cash_flow(window, *, fx_converted: bool = False) -> Option
     if attested is not None:
         return attested
 
-    if fx_converted:
-        # The probe ratio is D&A[Qn] / D&A[Q1]. `scripts.fx_apply` multiplies
-        # each row by its OWN quarter's historical rate, so after conversion
-        # the ratio carries a spurious factor r_n / r_1: a 7% quarterly FX
-        # move turns a genuine 1.60x into 1.488x and the row slips under the
-        # 1.5x bar (and the reverse can manufacture a flag). The ratio is
-        # only meaningful on ONE currency basis, so a converted window is
-        # reported as un-checkable rather than given a distorted verdict —
-        # `cumulative_detection_ran(..., fx_converted=True)` is False to
-        # match, and consumers disclose it like any other non-run.
-        return None
     rows = list(window or ())
-    flags = _probe_flags(rows)
+    flags = _probe_flags(rows, fx_converted)
     if not flags:
         return None
     idx, ratio, threshold, baseline = flags[0]
     q = rows[idx]
     quarter_index = int(_FISCAL_PERIOD_RE.fullmatch(q.fiscal_period).group(2))
+    unit = " in the filing currency" if fx_converted else ""
     return (
         f"cash_flow row {q.report_period} ({q.fiscal_period}) looks "
         f"year-to-date cumulative: {_CUMULATIVE_PROBE_FIELD}="
-        f"{q.cash_flow_row.get(_CUMULATIVE_PROBE_FIELD):,.0f} is {ratio:.2f}x "
+        f"{_probe_value(q.cash_flow_row, fx_converted):,.0f}{unit} is {ratio:.2f}x "
         f"the window's fiscal-Q1 "
         f"standalone-quarter baseline ({baseline:,.0f}), at or "
         f"above the {threshold:.1f}x threshold for a fiscal-Q"
@@ -1415,8 +1414,8 @@ def detect_cumulative_cash_flow(window, *, fx_converted: bool = False) -> Option
 
 def cumulative_flagged_periods(window, *, fx_converted: bool = False) -> frozenset:
     """report_periods of the rows in `window` the D&A probe reads as
-    year-to-date; empty when nothing is flagged or the probe cannot run
-    (FX-converted windows included, as in `detect_cumulative_cash_flow`).
+    year-to-date; empty when nothing is flagged or the probe cannot run.
+    `fx_converted` as in `detect_cumulative_cash_flow`.
 
     The probe judges each row against ONE window's fiscal-Q1 baseline. A
     later window that sums the same row may hold only the next fiscal year's
@@ -1426,13 +1425,12 @@ def cumulative_flagged_periods(window, *, fx_converted: bool = False) -> frozens
     Consumers collect these periods across every window and suppress each
     window containing one.
     """
-    if fx_converted:
-        return frozenset()
     rows = list(window or ())
-    return frozenset(rows[idx].report_period for idx, *_ in _probe_flags(rows))
+    return frozenset(rows[idx].report_period
+                     for idx, *_ in _probe_flags(rows, fx_converted))
 
 
-def _probe_flags(rows) -> list:
+def _probe_flags(rows, fx_converted: bool = False) -> list:
     """`[(idx, ratio, threshold, baseline), ...]` for every row the D&A probe
     reads as year-to-date, oldest first; empty when nothing is flagged or the
     probe cannot run. The one implementation of the threshold test, shared by
@@ -1446,14 +1444,11 @@ def _probe_flags(rows) -> list:
     # here was an avoidable false negative (e.g. Q3 D&A null while Q2 is
     # plainly 2x Q1 and OCF/capex are fully populated — the FCF consumers
     # would then sum the contaminated window).
-    das: list[Optional[float]] = []
-    for q in rows:
-        value = q.cash_flow_row.get(_CUMULATIVE_PROBE_FIELD)
-        das.append(float(value) if _is_positive_finite(value) else None)
+    das = [_probe_value(q.cash_flow_row, fx_converted) for q in rows]
     if sum(1 for d in das if d is not None) < 2:
         return []  # fail open — need a probe row AND a baseline
 
-    baseline = _usable_q1_anchor(rows)
+    baseline = _usable_q1_anchor(rows, fx_converted)
     if baseline is None:
         # No trustworthy baseline. Deliberately NOT falling back to a
         # statistic over the other rows: the median of the peers is inflated

@@ -95,9 +95,9 @@ the canonical instance of "a plausible-looking wrong number silently feeding a
 trade" — the pipeline behaved correctly at every step given its inputs.
 
 **Why the existing layers missed it.** `currency_consistency` fired
-`mixed_unrepairable`, but that status is EXPECTED here (DL3c converts only the
-master set, so within-row mixing is by design) and carries no signal about this
-defect. `anomalous_quarters` was **empty** — its contract is revenue-QoQ /
+`mixed_unrepairable`, but in that run the fetch itself had converted part of each
+row (fixed 2026-12-25: saved rows stay in the filing currency), so it carried no
+signal about this defect. `anomalous_quarters` was **empty** — its contract is revenue-QoQ /
 gross-margin on income statements only, and deliberately narrow (it exists to stop
 agents discarding genuine cyclical extremes). Typed loaders check shape, not
 cross-row plausibility.
@@ -131,11 +131,8 @@ between quarters, and `net_income` was the field shrunk by 148.595). Both
 prompts — separate agents — now carry the same rule: corroborate against a
 company-reported period/annual total, or `unknown`.
 
-**Also stale (documentation drift, harmless but misleading):** `.claude/rules/scripts-contracts.md`,
-`rules/units.md` and `scripts/fetch.py` comments describe a "12-field master set";
-`ADR_CORRECT_MONEY_FIELDS` in `scripts/adr/correct.py` actually holds **10** fields
-across 3 statement families (income 4 incl. the `total_revenue` alias, balance 3,
-cash-flow 3). Do not treat "12" as a contract.
+Which columns a producer converts, and what a saved row is in: `rules/units.md`
+§DL3c post-FX-conversion convention.
 
 ### API Array Order — depends on array TYPE, not data source
 
@@ -204,7 +201,8 @@ On some yfinance-fallback feeds the cash-flow rows are **YTD-cumulative**
 `cash_flows[:4]` TTM then double-counts. Separately, the `free_cash_flow` field
 is occasionally corrupted (large negative while OCF is strongly positive and
 capex small) → re-derive `FCF = OCF − capex` and cross-check `metrics_snapshot`
-FCF/share. `extract_fcf`'s dual `api_fcf` vs `ocf_minus_capex` path already
+FCF/share (not when its `basis_check` carries a `reason`: a split came after the
+period). `extract_fcf`'s dual `api_fcf` vs `ocf_minus_capex` path already
 handles the corrupted-FCF case (and treats trailing-null FCF as a YTD-in-progress
 signal) for its OWN output — but it does NOT de-cumulate YTD rows. So for a
 by-hand statement read, only de-cumulate (`Qn = YTDn − YTD(n-1)`) when the period
@@ -242,11 +240,12 @@ caution for `interest_coverage`) is the scoring action cross-referenced above.
 
 **ADR dual-source debt artifact:** for ADRs, `total_debt` (FDS, FX-precise) and
 `current_debt + non_current_debt` (yfinance, often round-to-the-million) can
-disagree ~6x. All three ARE in the DL3c converted-field set (FX-handled, not
-outside repair scope — repair converts a field when the row classifies it native,
-leaves it when already USD); the ~6x gap is nonetheless a dual-SOURCE conflict
-(FDS vs yfinance, same currency) that FX repair does not reconcile. Prefer the
-FX-precise `total_debt` for EV / leverage.
+disagree ~6x. In a saved row all three are in the row's `currency` (unless a
+`currency_consistency` marker says otherwise), so the ~6x gap is a dual-SOURCE
+conflict (FDS vs yfinance) that no FX step reconciles. Prefer the
+FX-precise `total_debt` for EV / leverage, except on a row that
+`data_quality.debt_contradictions` lists: there the `debt_contradictions` rule
+of the prompt in use decides.
 
 ### Negative / Sign-Flipped `property_plant_and_equipment` (upstream anomaly)
 > → Scoring action: `prompts/references/scoring-calibration.md` §Fundamental 2.
@@ -396,9 +395,10 @@ human-facing audit trail.
   `both_opposite_sign_null`, `both_invalid_null`.
   Emit-phase failures (3): `shares_unavailable` — the state machine picked a
   valid TTM but Stage 4 couldn't divide by shares (balance sheet missing or
-  outstanding_shares non-positive); `share_count_basis_unverified` — a split
-  is dated after the share count, so price (split-adjusted) and the reported
-  count may be on different bases; `split_history_unknown` — the split record
+  outstanding_shares non-positive); `share_count_basis_unverified` — the
+  reported count does not fit the price: a split is dated after it, or price ×
+  the count is far below the company's own cap (a share class or recent issue
+  left out; `errors` says which); `split_history_unknown` — the split record
   in `01_price_data.json` is missing or does not reach the share count's date.
   All three emit `fcf_per_share: null`.
   Pre/post-aggregation data-integrity failures (2):

@@ -5,7 +5,7 @@ which mis-represented "not implemented" as "successful no-data".
 Real Finnhub news fallback lives in
 `scripts.sources.financial_datasets._fetch_news_finnhub` (called
 from `fetch_news_data` when the primary FD news endpoint returns
-zero items).
+zero items); the HTTP call itself is `finnhub_rows` there.
 
 This module is kept as a future-impl placeholder. `fetch_news`
 returns FAILED so any caller that bypasses the production
@@ -28,7 +28,7 @@ def fetch_news(ticker: str, days_back: int = 7) -> AdapterResult:  # adapter-hel
     legacy import paths), but explicitly annotate as a deliberate
     non-entrypoint via the `# adapter-helper-ok` audit comment. The
     real Finnhub HTTP path lives in financial_datasets
-    `_fetch_news_finnhub` and IS in HTTP_INFRASTRUCTURE_ALLOWLIST.
+    `finnhub_rows`, which IS in HTTP_INFRASTRUCTURE_ALLOWLIST.
     """
     return AdapterResult.failed(
         code=ErrorCode.INTERNAL_ERROR,

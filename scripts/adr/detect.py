@@ -342,8 +342,7 @@ def _sbc_period_basis(latest_cf: Mapping, cf_rows) -> tuple[Optional[str], Optio
             continue
         # The D&A ratio is NOT currency-invariant: a USD baseline under a EUR
         # candidate measures an FX move as accumulation, which is why
-        # `detect_cumulative_cash_flow` refuses an FX-converted window
-        # outright. `_discrete_quarter_sbc` already rejected a mismatched
+        # `detect_cumulative_cash_flow` reads the amounts as filed. `_discrete_quarter_sbc` already rejected a mismatched
         # prior; the probe that decides WHETHER to subtract did not (codex
         # review, 2026-08-30).
         row_cur = str(row.get("currency") or "").strip().upper()

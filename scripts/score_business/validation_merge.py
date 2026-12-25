@@ -1,11 +1,7 @@
 """Merge two-phase 00_validation.json after phase-2 fetch.
 
-Replaces the inline `python3 -c` block previously in score-business
-SKILL.md Step 4.5. Promoting to a script lets us:
-1. Unit-test the merge logic
-2. Avoid bash heredoc parameter quoting traps
-3. Surface the rule explicitly: phase 2 wins on conflicts UNLESS phase 2's
-   entry is a SKIPPED placeholder, in which case phase 1's live entry wins.
+The rule: phase 2 wins on conflicts UNLESS phase 2's entry is a SKIPPED
+placeholder, in which case phase 1's live entry wins.
 
 The reason: phase 2's fetch only ran for a subset of categories
 (--categories 05_filing_summary etc.). For categories phase 2 didn't
@@ -164,15 +160,10 @@ def merge_validation(
     if not is_live_entry(p2_growth) and is_live_entry(p1_growth):
         merged["growth_stock_mode"] = p1_growth
 
-    # POSITIVE evidence that the two-phase merge ran (feedback 2026-08-29
-    # monitor ②b). score-business Step 4.5 used to prove it NEGATIVELY —
-    # "if `.validation_phase1.json` still exists, Step 3's merge did not
-    # run" — which reads a `rm -f` as if it always succeeds. On a Cowork
-    # FUSE mount `rm` returns EPERM for an existing file, so the temp file
-    # always survived and the assertion fired on every full/partial run
-    # while the merge had in fact succeeded. Set LAST and unconditionally,
-    # so an inherited value in either input cannot contradict what this
-    # call actually did.
+    # POSITIVE evidence that the merge ran: `score_business.step assemble` reads
+    # it. The absence of `.validation_phase1.json` cannot prove it, because a
+    # Cowork FUSE mount refuses the delete. Set LAST and unconditionally, so an
+    # inherited value in either input cannot contradict what this call did.
     merged["two_phase_merged"] = True
 
     return merged

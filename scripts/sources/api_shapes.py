@@ -959,6 +959,15 @@ FMP_SEGMENT_SHAPE = [
     },
 ]
 
+FMP_INSIDER_SHAPE = [
+    {
+        "symbol": str,
+        "filingDate": Date_yyyy_mm_dd,
+        # Blank on a holdings row (Form 3), which carries no transaction.
+        "transactionType": str,
+    },
+]
+
 FMP_STATEMENT_SHAPE = [
     {
         # `date` → report_period; `period` ("Q1".."Q4") + `calendarYear` →
@@ -1010,7 +1019,7 @@ __all__ = [
     "FD_PRICE_SHAPE", "FD_METRICS_SHAPE", "FD_FINANCIALS_SHAPE",
     "FD_COMPANY_SHAPE", "FD_NEWS_SHAPE", "FD_SEGMENTED_SHAPE",
     "FD_INSIDER_SHAPE", "FD_ANALYST_SHAPE", "FD_EARNINGS_SHAPE",
-    "FMP_SEGMENT_SHAPE",
+    "FMP_SEGMENT_SHAPE", "FMP_INSIDER_SHAPE",
     "FD_INST_SHAPE",
     "FD_RATES_SNAPSHOT_SHAPE", "FD_RATES_HIST_SHAPE",
     "YAHOO_CHART_SHAPE",

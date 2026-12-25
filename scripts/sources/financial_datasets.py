@@ -12,11 +12,13 @@ import os
 import ssl
 import sys
 import urllib.parse
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Dict, Tuple
 
 from scripts.constants import BASE_URL, YAHOO_BASE_URL
 from .common import (
+    FINNHUB_POLICY,
+    HttpPolicy,
     is_bool_like, is_us_country, make_request, safe_urlopen,
     sanitize_dict_numerics,
     safe_num, coerce_known_numeric_fields, emit_with_numeric_coerce,
@@ -243,7 +245,8 @@ _NON_EQUITY_CLASS_MARKERS = (
 # `transaction_shares: "bad"` and `transaction_price: "bad"` slipped
 # through PASSED pre-fix.
 _INSIDER_NUMERIC_FIELDS = frozenset({
-    "transaction_shares", "transaction_price", "transaction_value",
+    "transaction_shares", "transaction_price", "transaction_price_per_share",
+    "transaction_value",
     "shares_owned_before_transaction", "shares_owned_after_transaction",
 })
 
@@ -1209,32 +1212,30 @@ def fetch_company_data(ticker: str) -> AdapterResult:
 # News
 # ---------------------------------------------------------------------------
 
-def _fetch_news_finnhub(ticker: str, limit: int = 10) -> Tuple[list, str]:
-    """Finnhub fallback for news when Financial Datasets API returns 0.
+def finnhub_rows(ticker: str, start: date, end: date,
+                 policy: HttpPolicy = FINNHUB_POLICY) -> Tuple[list, str]:
+    """Raw Finnhub company-news rows for UTC days `start`..`end` inclusive.
 
-    Returns (articles, status) tuple where status is one of:
-      "ok"            — Finnhub returned (possibly-empty) article list
-      "no_api_key"    — FINNHUB_API_KEY missing; fallback unavailable
-      "fallback_error" — Finnhub call raised an exception
+    Returns (rows, status) where status is one of:
+      "ok"             — Finnhub answered (possibly with an empty list)
+      "no_api_key"     — FINNHUB_API_KEY missing
+      "unauthorized" / "rate_limited" — the provider refused
+      "fallback_error" — transport failure or a non-list body
 
-    ISS-043 (Loop2 backlog): pre-fix returned bare `list`, conflating
-    success-empty with no-api-key with exception-failure. Caller couldn't
-    distinguish "Finnhub agrees there's no news" from "we never reached
-    Finnhub". Status string lets the caller emit a meaningful envelope.
+    The provider silently keeps only the newest ~250 rows of a range, so a
+    caller that needs the whole range must check the RAW count.
     """
     import os
     api_key = os.environ.get("FINNHUB_API_KEY")
     if not api_key:
         return [], "no_api_key"
+    # Finnhub spells share classes with a dot: BRK.B answers, BRKB and BRK-B
+    # return an empty list (probe 2026-12-23).
+    symbol = ticker.replace("-", ".")
     try:
-        from datetime import timedelta
-        now = datetime.now(timezone.utc)
-        start = (now - timedelta(days=7)).strftime("%Y-%m-%d")
-        end = now.strftime("%Y-%m-%d")
-        # Normalize ticker for Finnhub (strip share class dots)
-        symbol = ticker.replace(".", "")
         params = urllib.parse.urlencode({
-            "symbol": symbol, "from": start, "to": end, "token": api_key,
+            "symbol": symbol, "from": start.isoformat(), "to": end.isoformat(),
+            "token": api_key,
         })
         url = f"https://finnhub.io/api/v1/company-news?{params}"
         # ISS-177 (Loop23 cycle 1 fresh-session-10): switch from
@@ -1245,11 +1246,10 @@ def _fetch_news_finnhub(ticker: str, limit: int = 10) -> Tuple[list, str]:
         # the helper raises HttpStatusError on 4xx/5xx, which we map
         # back to the legacy status strings the caller expects.
         from scripts.sources.common import (
-            FINNHUB_POLICY, safe_http_get_json, HttpStatusError,
-            RetryExhaustedError,
+            safe_http_get_json, HttpStatusError, RetryExhaustedError,
         )
         try:
-            data = safe_http_get_json(url, policy=FINNHUB_POLICY)
+            data = safe_http_get_json(url, policy=policy)
         except HttpStatusError as e:
             # ISS-165 contract preserved: caller at fetch_news_data
             # branches on these specific strings.
@@ -1274,10 +1274,10 @@ def _fetch_news_finnhub(ticker: str, limit: int = 10) -> Tuple[list, str]:
             # for what was actually rate limiting. Map exhausted-429
             # back to "rate_limited" so the rate-limit signal survives.
             #
-            # ISS-220 SF-B (Loop32 cycle 2): _fetch_news_finnhub returns
+            # ISS-220 SF-B (Loop32 cycle 2): this function returns
             # `(list, str)` with legacy string-vocab statuses
             # ("rate_limited" / "unauthorized" / "fallback_error" /
-            # "no_results") — NOT AdapterResult. fetch_news_data caller
+            # "no_api_key" / "ok") — NOT AdapterResult. fetch_news_data caller
             # pattern-matches on these strings (see ISS-024 / Cycle 4).
             # The hand-rolled classification stays here intentionally;
             # routing through adapter_error_from_exception would emit
@@ -1292,72 +1292,7 @@ def _fetch_news_finnhub(ticker: str, limit: int = 10) -> Tuple[list, str]:
         # would TypeError at `data[:limit]`. Treat as fallback_error.
         if not isinstance(data, list):
             return [], "fallback_error"
-        articles = []
-        import math as _math
-        # Tenth cold round: iterate the FULL list and count usable articles
-        # against `limit`, instead of slicing first — `data[:limit]` let
-        # `limit` unusable leading rows hide valid ones behind them (the
-        # filter-before-gate ordering bug, third sighting in this repo).
-        for n in data:
-            if len(articles) >= limit:
-                break
-            # ISS-220 4.6 (Loop32 cycle 2): guard non-dict rows. Pre-fix
-            # `n.get(...)` raised AttributeError on a mixed list (e.g.
-            # `[{...}, "string"]`) and the outer `except Exception` jumped
-            # the loop, discarding all valid articles already appended.
-            # Skip malformed rows individually so partial-result
-            # preservation holds.
-            if not isinstance(n, dict):
-                continue
-            ts = n.get("datetime")
-            # ISS-171 (Loop21 cycle 1 fresh-session-8): bool is int subclass —
-            # `datetime.fromtimestamp(True, ...)` produces 1970-01-01T00:00:01.
-            # Also reject non-finite floats and non-positive epochs.
-            # Mirrors ISS-139/151 (bool / int subclass surprise) +
-            # numpy-bool guard via is_bool_like.
-            if (
-                ts is None
-                or is_bool_like(ts)
-                or not isinstance(ts, (int, float))
-                or (isinstance(ts, float) and not _math.isfinite(ts))
-                or ts <= 0
-            ):
-                pub = None
-            else:
-                try:
-                    pub = datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
-                except (OSError, OverflowError, ValueError):
-                    pub = None
-            # ISS-186 (Loop25 cycle 1 fresh-session-12): validate string
-            # types per article. Pre-fix `headline: ["bad"]` (list) or
-            # `url: 123` (int) slipped through PASSED then `.get(k, "")`
-            # left them as-is; downstream consumers expecting str
-            # crashed or rendered garbage. Coerce non-string to "".
-            def _safe_str(v):
-                return v if isinstance(v, str) else ""
-            # Tenth cold round: DROP the titleless row here. ISS-186's
-            # comment promised the drop would happen "at the next layer" and
-            # no layer ever did it — the caller returns PASSED on mere list
-            # non-emptiness, so a coerced-"" headline reached the gate as a
-            # clean important-tier article no consumer can classify.
-            _title = _safe_str(n.get("headline"))
-            if not _title.strip():
-                continue
-            articles.append({
-                "title": _title,
-                "url": _safe_str(n.get("url")),
-                "source": f"Finnhub:{_safe_str(n.get('source')) or 'Unknown'}",
-                "published_at": pub,
-                "sentiment": None,
-                "summary": _safe_str(n.get("summary"))[:500],
-            })
-        if data and not articles:
-            # Rows existed but none was usable — provider drift, NOT "no news
-            # exists". "ok"+empty maps downstream to NOT_FOUND, which the
-            # assemble exemption reads as structural absence; drift must
-            # surface as an upstream error (retryable, gates) instead.
-            return [], "fallback_error"
-        return articles, "ok"
+        return data, "ok"
     except Exception as e:
         err = str(e)
         if api_key:
@@ -1372,6 +1307,89 @@ def _fetch_news_finnhub(ticker: str, limit: int = 10) -> Tuple[list, str]:
             err = _scrub_detail(err, (api_key,))
         print(f"[WARN] Finnhub news fallback failed: {err}", file=sys.stderr)
         return [], "fallback_error"
+
+
+def finnhub_articles(data: list, limit: int | None = None) -> list:
+    """Finnhub rows in this system's article shape; titleless rows dropped."""
+    articles = []
+    import math as _math
+    # Tenth cold round: iterate the FULL list and count usable articles
+    # against `limit`, instead of slicing first — `data[:limit]` let
+    # `limit` unusable leading rows hide valid ones behind them (the
+    # filter-before-gate ordering bug, third sighting in this repo).
+    for n in data:
+        if limit is not None and len(articles) >= limit:
+            break
+        # ISS-220 4.6 (Loop32 cycle 2): guard non-dict rows. Pre-fix
+        # `n.get(...)` raised AttributeError on a mixed list (e.g.
+        # `[{...}, "string"]`) and the outer `except Exception` jumped
+        # the loop, discarding all valid articles already appended.
+        # Skip malformed rows individually so partial-result
+        # preservation holds.
+        if not isinstance(n, dict):
+            continue
+        ts = n.get("datetime")
+        # ISS-171 (Loop21 cycle 1 fresh-session-8): bool is int subclass —
+        # `datetime.fromtimestamp(True, ...)` produces 1970-01-01T00:00:01.
+        # Also reject non-finite floats and non-positive epochs.
+        # Mirrors ISS-139/151 (bool / int subclass surprise) +
+        # numpy-bool guard via is_bool_like.
+        if (
+            ts is None
+            or is_bool_like(ts)
+            or not isinstance(ts, (int, float))
+            or (isinstance(ts, float) and not _math.isfinite(ts))
+            or ts <= 0
+        ):
+            pub = None
+        else:
+            try:
+                pub = datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+            except (OSError, OverflowError, ValueError):
+                pub = None
+        # ISS-186 (Loop25 cycle 1 fresh-session-12): validate string
+        # types per article. Pre-fix `headline: ["bad"]` (list) or
+        # `url: 123` (int) slipped through PASSED then `.get(k, "")`
+        # left them as-is; downstream consumers expecting str
+        # crashed or rendered garbage. Coerce non-string to "".
+        def _safe_str(v):
+            return v if isinstance(v, str) else ""
+        # Tenth cold round: DROP the titleless row here. ISS-186's
+        # comment promised the drop would happen "at the next layer" and
+        # no layer ever did it — the caller returns PASSED on mere list
+        # non-emptiness, so a coerced-"" headline reached the gate as a
+        # clean important-tier article no consumer can classify.
+        _title = _safe_str(n.get("headline"))
+        if not _title.strip():
+            continue
+        articles.append({
+            "title": _title,
+            "url": _safe_str(n.get("url")),
+            "source": f"Finnhub:{_safe_str(n.get('source')) or 'Unknown'}",
+            "published_at": pub,
+            "sentiment": None,
+            "summary": _safe_str(n.get("summary"))[:500],
+        })
+    return articles
+
+
+def _fetch_news_finnhub(ticker: str, limit: int = 10) -> Tuple[list, str]:
+    """Finnhub fallback (last 7 days) when Financial Datasets returns 0.
+
+    Returns (articles, status); status as `finnhub_rows`. ISS-043 (Loop2
+    backlog): the status keeps "Finnhub agrees there's no news" apart from
+    "we never reached Finnhub".
+    """
+    today = datetime.now(timezone.utc).date()
+    data, status = finnhub_rows(ticker, today - timedelta(days=7), today)
+    articles = finnhub_articles(data, limit)
+    if data and not articles:
+        # Rows existed but none was usable — provider drift, NOT "no news
+        # exists". "ok"+empty maps downstream to NOT_FOUND, which the
+        # assemble exemption reads as structural absence; drift must
+        # surface as an upstream error (retryable, gates) instead.
+        return [], "fallback_error"
+    return articles, status
 
 
 def fetch_news_data(ticker: str, limit: int = 10) -> AdapterResult:
@@ -1456,17 +1474,17 @@ def fetch_news_data(ticker: str, limit: int = 10) -> AdapterResult:
             #   "ok" + empty     → Finnhub agrees zero news (real empty)
             #   "no_api_key"     → fallback unavailable; treat as primary empty
             #   "fallback_error" → Finnhub errored; surface in meta
-            finnhub_articles, finnhub_status = _fetch_news_finnhub(ticker, limit)
-            if finnhub_articles:
-                latest_date = finnhub_articles[0].get("published_at")
+            fallback_articles, finnhub_status = _fetch_news_finnhub(ticker, limit)
+            if fallback_articles:
+                latest_date = fallback_articles[0].get("published_at")
                 print(
-                    f"    Finnhub fallback: {len(finnhub_articles)} articles",
+                    f"    Finnhub fallback: {len(fallback_articles)} articles",
                     file=sys.stderr,
                 )
                 return AdapterResult.passed(
                     data={
-                        "articles": finnhub_articles,
-                        "count": len(finnhub_articles),
+                        "articles": fallback_articles,
+                        "count": len(fallback_articles),
                         "latest_date": latest_date,
                         "source": "finnhub_fallback",
                     },
@@ -1731,10 +1749,158 @@ def fetch_segmented_revenues(
 # Insider trades
 # ---------------------------------------------------------------------------
 
-def fetch_insider_data(ticker: str, limit: int = 50) -> AdapterResult:
-    """Fetch insider trading data."""
+# Newest trades kept in the file: 1,564 rows (CRWD) are ~700 KB, and agents
+# read it. The summary covers every row fetched.
+_INSIDER_ROWS_KEPT = 50
+# People buying on one date at one price: TSM's monthly employee plan has 28-31,
+# share offerings 10 and 19 (ZION, HBAN); 24 other tickers never pass 6.
+_PLAN_PURCHASE_PEOPLE = 10
+
+
+def insider_window_start(as_of: str, months: int = 6) -> str:
+    """The date `months` calendar months before `as_of`, inside the window."""
+    import calendar
+    import datetime as _dt
+    end = _dt.date.fromisoformat(as_of)
+    years, month0 = divmod(end.year * 12 + end.month - 1 - months, 12)
+    day = min(end.day, calendar.monthrange(years, month0 + 1)[1])
+    return _dt.date(years, month0 + 1, day).isoformat()
+
+
+def filings_pass(filing_dates: list, start: str) -> bool:
+    """True when a newest-first run of filings goes back past `start`. A trade is
+    filed on or after its date, so what follows holds no trade in the window. A
+    date that is not one, or a run out of order, proves nothing."""
+    return (bool(filing_dates) and len(_iso_dates(filing_dates)) == len(filing_dates)
+            and filing_dates == sorted(filing_dates, reverse=True)
+            and filing_dates[-1] < start)
+
+
+def _insider_direction(t: Dict) -> str:
+    """Trade DIRECTION comes from transaction_type, NOT the sign of
+    transaction_shares: FD returns a positive MAGNITUDE for sales (MU 20260522:
+    50 open-market sales scored as 50 buys, net_shares +48090). Anchored on
+    "open market" so the "exercise-price" substring in "Tax or exercise-price
+    share withholding" cannot trap a disposal into a buy. Routine comp (grants,
+    option exercises, tax withholding, gifts) is "other", never silently a buy
+    (rules/producer-consumer.md #4)."""
+    tt = (t.get("transaction_type") or "").strip().lower()
+    if "open market" in tt:
+        if "purchase" in tt or "bought" in tt or "buy" in tt:
+            return "buy"
+        if "sale" in tt or "sold" in tt or "sell" in tt:
+            return "sell"
+    return "other"
+
+
+def _insider_shares(t: Dict) -> float:
+    """Magnitude only (a minority of sales are signed); 0 when there is none."""
+    import math
+    v = t.get("transaction_shares")
+    # ISS-141 (Loop12 cycle 1): is_bool_like covers numpy.bool_.
+    if v is None or is_bool_like(v):
+        return 0
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return 0
+    return abs(f) if math.isfinite(f) else 0  # ISS-053: no inf in the totals
+
+
+def _insider_days(t: Dict, as_of: str) -> tuple:
+    """(trade day, filing day), None for a date that is not one. A trade is filed
+    on or after its day: a later trade day is a typing error, not a date."""
+    day, filed = ((_iso_dates([t.get(k)]) or [None])[0]
+                  for k in ("transaction_date", "filing_date"))
+    return (day if day and day <= (filed or as_of) else None), filed
+
+
+def insider_payload(rows: list, as_of: str, *, source: str, requested: int,
+                    truncated, reached: bool) -> Dict:
+    """`04_insider_data` of either source: the newest rows, the net of the six
+    months up to `as_of` over ALL rows, and whether those months are whole.
+
+    `reached`: the feed was read back past the window's start, or holds no older
+    row. A row filed after `as_of` was not known on that date and is left out.
+    """
+    start = insider_window_start(as_of)
+    # Sanitize first, so the totals and the emitted rows agree (ISS-220 4.27).
+    rows = emit_with_numeric_coerce(
+        [t for t in rows if not any(f > as_of for f in _iso_dates([t.get("filing_date")]))],
+        numeric_fields=_INSIDER_NUMERIC_FIELDS)
+    window = [t for t in rows
+              if start <= (_insider_days(t, as_of)[0] or "") <= as_of]
+    buys = [t for t in window if _insider_direction(t) == "buy"]
+    sells = [t for t in window if _insider_direction(t) == "sell"]
+
+    # A purchase many people make on one day at one price is an employee plan
+    # or an offering, not ten decisions.
+    people: Dict = {}
+
+    def lot(t):
+        return t["transaction_date"], t.get("transaction_price_per_share")
+
+    for t in buys:
+        name = t.get("name")
+        if (lot(t)[1] or 0) > 0 and name is not None and name.strip():
+            people.setdefault(lot(t), set()).add(name.strip())
+    plan = [t for t in buys if len(people.get(lot(t), ())) >= _PLAN_PURCHASE_PEOPLE]
+    buys = [t for t in buys if len(people.get(lot(t), ())) < _PLAN_PURCHASE_PEOPLE]
+    bought = sum(_insider_shares(t) for t in buys)
+    sold = sum(_insider_shares(t) for t in sells)
+
+    # A row that may be in the window could turn the net when it has no type, or
+    # is a purchase or sale without a date or a share count. The trade date
+    # places a row; without one, a filing before the window opened does.
+    open_rows = any(
+        (start <= day <= as_of if day else not (filed and filed < start))
+        and (not (t.get("transaction_type") or "").strip()
+             or _insider_direction(t) != "other" and not (day and _insider_shares(t)))
+        for t in rows
+        for day, filed in [_insider_days(t, as_of)])
+    latest_filing = max(_iso_dates(t.get("filing_date") for t in rows), default=None)
+    # Every filer files yearly at least (director grants): a feed silent for a
+    # year has stopped (FDS holds no GOOG filing after 2023-02).
+    year_ago = insider_window_start(as_of, 12)
+    dates = [day for t in rows if (day := _insider_days(t, as_of)[0])]
+    return {
+        "trades": rows[:_INSIDER_ROWS_KEPT],
+        "count": len(rows[:_INSIDER_ROWS_KEPT]),
+        "summary": {
+            "buy_count": len(buys),
+            "sell_count": len(sells),
+            "total_shares_bought": bought,
+            "total_shares_sold": sold,
+            "net_shares": bought - sold,
+            "other_count": len(window) - len(buys) - len(sells) - len(plan),
+            "plan_purchase_count": len(plan),
+            "plan_shares_bought": sum(_insider_shares(t) for t in plan),
+            "direction_basis": "open_market_transaction_type",
+        },
+        "coverage": {
+            "source": source,
+            "window_start": start,
+            "window_end": as_of,
+            "six_months_complete": bool(
+                reached and not open_rows
+                and latest_filing is not None and latest_filing >= year_ago),
+            "rows_requested": requested,
+            "rows_returned": len(rows),
+            "rows_with_valid_date": len(dates),
+            "earliest_transaction_date": min(dates, default=None),
+            "latest_transaction_date": max(dates, default=None),
+            "latest_filing_date": latest_filing,
+            "truncated": truncated,
+        },
+    }
+
+
+def fetch_insider_data(ticker: str, limit: int = 50, *, as_of: str = "") -> AdapterResult:
+    """Fetch insider trading data. `as_of` is the run's date (default today)."""
+    import datetime as _dt
     src = "financial_datasets.fetch_insider_data"
     try:
+        as_of = as_of or _dt.datetime.now(_dt.timezone.utc).date().isoformat()
         # ISS-027: urlencode all params.
         url = f"{BASE_URL}/insider-trades?" + urllib.parse.urlencode({
             "ticker": ticker, "limit": limit,
@@ -1783,115 +1949,21 @@ def fetch_insider_data(ticker: str, limit: int = 50) -> AdapterResult:
                 code=ErrorCode.NOT_FOUND,
                 detail="empty insider_trades list",
                 source=src,
-                data={"trades": [], "count": 0, "summary": {}},
+                # No `data`: an empty summary reads as a neutral feed.
             )
 
-        def _ts(t):
-            # ISS-053 (Loop3 backlog): reject NaN/Infinity. `float("Infinity")`
-            # would parse and produce sum() = inf in totals, leaking
-            # non-finite numbers into JSON output (downstream
-            # serializers may emit invalid JSON).
-            import math
-            v = t.get("transaction_shares")
-            # ISS-141 (Loop12 cycle 1): is_bool_like covers numpy.bool_.
-            # pre-fix only Python bool was rejected; numpy bool would slip
-            # through to `float(v)` and silently become a 1-share trade.
-            # If L126 sanitizer ever stops fail-loud-rejecting bools, this
-            # site becomes the silent-corruption surface.
-            if v is None or is_bool_like(v):
-                return 0
-            try:
-                f = float(v)
-            except (TypeError, ValueError):
-                return 0
-            if not math.isfinite(f):
-                return 0
-            return f
-
-        # ISS-220 4.27 (Loop36 cycle 1): P3 sym-ext gap.
-        # Pre-fix ordered: raw → summary (via _ts) → sanitize → emit.
-        # Summary used `_ts(t)` which has its own coerce, but other
-        # numeric fields per-row (transaction_value, transaction_price,
-        # shares_owned_*) were sanitized AFTER summary computation —
-        # so the emit row's values for those fields differ from what
-        # any consumer-side audit re-computing the summary from
-        # sanitized_trades would see (string drift `"500"` survives
-        # `_ts` for transaction_shares but is None'd for
-        # transaction_value in sanitize). Sanitize FIRST, derive
-        # summary from sanitized_trades for full consistency.
-        # ISS-116 (Loop8 cycle 2) + ISS-184 (Loop25 cycle 1): individual
-        # trade items have many numeric fields (transaction_price /
-        # transaction_value / shares_owned_*) that aren't validated by
-        # FD_INSIDER_SHAPE. emit_with_numeric_coerce handles bool/
-        # NaN/Inf + string-drift coercion across the list-of-rows shape.
-        sanitized_trades = emit_with_numeric_coerce(
-            trades, numeric_fields=_INSIDER_NUMERIC_FIELDS,
-        )
-
-        # Trade DIRECTION comes from transaction_type, NOT the sign of
-        # transaction_shares. FD returns transaction_shares as a positive
-        # MAGNITUDE for sales (143/151 stored open-market sales are
-        # positive), so the old `_ts(t) > 0 => buy` rule inverted the net
-        # insider signal (MU 20260522: 50 open-market sales scored as 50
-        # buys, net_shares +48090). See regression test
-        # test_insider_direction_from_transaction_type_not_share_sign.
-        # Anchor on the "open market" prefix so the "exercise-price"
-        # substring in "Tax or exercise-price share withholding" cannot
-        # trap a disposal into a buy. Routine comp (grants, option
-        # exercises, tax withholding, gifts) is not a discretionary
-        # sentiment signal -> bucketed as "other", never silently counted
-        # as a buy (rules/producer-consumer.md #4).
-        def _direction(t):
-            tt = (t.get("transaction_type") or "").strip().lower()
-            if "open market" in tt:
-                if "purchase" in tt or "bought" in tt or "buy" in tt:
-                    return "buy"
-                if "sale" in tt or "sold" in tt or "sell" in tt:
-                    return "sell"
-            return "other"
-
-        buys = [t for t in sanitized_trades if _direction(t) == "buy"]
-        sells = [t for t in sanitized_trades if _direction(t) == "sell"]
-        other_count = sum(1 for t in sanitized_trades if _direction(t) == "other")
-
-        # Magnitude only — transaction_shares sign is unreliable; abs()
-        # also neutralizes the negatively-signed minority of sales.
-        total_bought = sum(abs(_ts(t)) for t in buys)
-        total_sold = sum(abs(_ts(t)) for t in sells)
-
-        # The summary totals cover ONLY these rows, so the window they span
-        # travels with them (TXG 20261209: 10 trades over 2026-11-27..30 read
-        # as a 6-month net). Absent dates stay out of min/max, never "".
-        _dates = _iso_dates(t.get("transaction_date") for t in sanitized_trades
-                            if isinstance(t, dict))
-        coverage = {
-            "rows_requested": limit,
-            "rows_returned": len(sanitized_trades),
-            "rows_with_valid_date": len(_dates),
-            "earliest_transaction_date": min(_dates) if _dates else None,
-            "latest_transaction_date": max(_dates) if _dates else None,
-            "truncated": truncated,
-        }
-        data = {
-            "trades": sanitized_trades,
-            "count": len(sanitized_trades),
-            "summary": {
-                "buy_count": len(buys),
-                "sell_count": len(sells),
-                "total_shares_bought": total_bought,
-                "total_shares_sold": total_sold,
-                "net_shares": total_bought - total_sold,
-                "other_count": other_count,
-                "direction_basis": "open_market_transaction_type",
-            },
-            "coverage": coverage,
-        }
+        data = insider_payload(
+            trades, as_of, source="financial_datasets", requested=limit,
+            truncated=truncated,
+            reached=(truncated is None and len(trades) < limit
+                     or filings_pass([t["filing_date"] for t in trades],
+                                     insider_window_start(as_of))))
         if truncated is None:
             return AdapterResult.passed(data=data, meta={"source_hint": "fd_insider"})
         # insider is AUXILIARY: PARTIAL demotes only the disclosure-level
         # top status and never enters degraded_categories (assemble.py), so
         # it marks the short window without vetoing anything.
-        detail = (f"returned {len(sanitized_trades)} of {limit} requested trades; "
+        detail = (f"returned {len(trades)} of {limit} requested trades; "
                   + ("paging stopped with next_page_url still set"
                      if truncated == "confirmed" else
                      "whole 10-row pages and no next_page_url"))

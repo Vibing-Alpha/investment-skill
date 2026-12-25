@@ -158,11 +158,10 @@ def detect_anomalous_quarters(
     when nothing is extreme). Never raises.
 
     `margin_reliable=False` (mixed-currency-unrepairable statements): skip the
-    gross-margin signal entirely. On that path `gross_profit` can be native while
-    `revenue` is USD, so `gross_profit/revenue` is a garbage cross-currency ratio
-    that would manufacture a fake margin anomaly — the system's own rule says not
-    to compute margins from those rows. Revenue QoQ stays (revenue is always in
-    the USD master set), so a real revenue peak is still surfaced.
+    gross-margin signal entirely. On that path `gross_profit` and `revenue` can
+    be in different currencies, so their ratio would manufacture a fake margin
+    anomaly. Revenue QoQ stays: it reads one column, and a flag is evidence for
+    the agent, not a verdict.
 
     KNOWN ISSUE (open, 2026-08-14) — these two signals cannot see a corrupt row
     whose `revenue` and `gross_profit` are intact but whose BOTTOM LINE is not.
@@ -171,10 +170,10 @@ def detect_anomalous_quarters(
     revenue-QoQ was correctly silent, the margin signal was correctly disabled
     (`margin_reliable=False`; forcing it on flags all 15 transitions as noise),
     and `net_income` is not an input here at all. A `net_income / revenue` signal
-    would be currency-safe on that path — both are DL3c master-set fields — but
-    needs threshold calibration against real cyclical swings and loss-making
-    quarters. Full write-up + why it is deferred: rules/units.md, "KNOWN ISSUE"
-    (dev-repo issue #7). Money-path — do not patch without the full-rigor path.
+    would read the affected column, but it also divides two columns that can be
+    in different currencies on that path, and it needs threshold calibration
+    against real cyclical swings and loss-making quarters. Full write-up + why it
+    is deferred: rules/units.md, "KNOWN ISSUE" (dev-repo issue #7). Money-path — do not patch without the full-rigor path.
     """
     if not isinstance(income_statements, list):
         return []

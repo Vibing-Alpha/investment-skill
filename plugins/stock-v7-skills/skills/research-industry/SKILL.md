@@ -61,11 +61,10 @@ done
 case "${STOCK_V7_HOME:-}" in /*) [ -z "$ROOT" ] && ROOT="$STOCK_V7_HOME";; esac   # env override seam — ABSOLUTE only (relative/~ is ignored, mirroring resolve_root's fail-closed; nothing can set it persistently in Cowork)
 if [ -z "$ROOT" ]; then
   # Cowork (ephemeral cwd): glob the clone under USER mounts only (exclude outputs/uploads + dot-folders),
-  # verify the composite repo marker (a stray dir merely NAMED stock-v7 must not count — round-11),
+  # verify the composite repo marker (a stray dir merely NAMED stock-v7 must not count),
   # then realpath-dedup (symlinked mounts → same real dir must NOT count as multiple roots).
   # TWO layouts, because a mount is whatever HOST FOLDER the user picked: the repo may be the mount
-  # ITSELF (they picked the clone: /sessions/<id>/mnt/stock-v7 — field report 2026-09-07, which the
-  # one-depth glob missed and cost every skill its root) or a child of it (they picked the parent:
+  # ITSELF (they picked the clone: /sessions/<id>/mnt/stock-v7) or a child of it (they picked the parent:
   # /sessions/<id>/mnt/<sel>/stock-v7). At mount depth the NAME is not required — it is the user's
   # folder name, not ours (a clone of the published `investment-skill` repo is not called stock-v7);
   # the composite marker is the identity check, and it is what makes dropping the name safe.
@@ -89,7 +88,7 @@ fi
 cd "$ROOT" 2>/dev/null || { echo "stock-v7: run the setup skill first" >&2; exit 1; }
 printf 'STOCK_V7_ROOT=%s\n' "$PWD"   # Step 0 EMITS the resolved abs root (post-cd $PWD) for the agent to capture
 PYBIN="$PWD/.venv/bin/python"; [ -x "$PYBIN" ] || PYBIN="$PWD/.venv/Scripts/python.exe"; [ -x "$PYBIN" ] || PYBIN=python3
-"$PYBIN" -m scripts.version_skew --expected-min "1.26.0" || true   # skew WARNING only (installed plugin vs clone) — never gates; placeholder baked to the release VERSION by the publish-time sync. Run this line VERBATIM — never substitute a version for the placeholder: unsubstituted it exits 0 silently, a guessed one prints a real-looking skew WARNING built from nothing, and the clone's OWN VERSION is the worst of the three — it compares equal by construction, so it exits 0 with no output and reads exactly like a clean check (feedback 2026-09-01)
+"$PYBIN" -m scripts.version_skew --expected-min "1.27.0" || true   # skew WARNING only (installed plugin vs clone) — never gates; placeholder baked to the release VERSION by the publish-time sync. Run this line VERBATIM — never substitute a version for the placeholder: unsubstituted it exits 0 silently, a guessed one prints a real-looking skew WARNING built from nothing, and the clone's OWN VERSION is the worst of the three — it compares equal by construction, so it exits 0 with no output and reads exactly like a clean check
 ```
 
 > **Single-writer note (concurrency probe):** same-slug/day runs share
@@ -274,7 +273,7 @@ PRIOR_DIR=$("$PYBIN" -m scripts.delta.resolver find-latest-prior \
   --ticker "industry/$SLUG" --skill research-industry)
 
 
-# Closing round-13 F2: fresh-destination guard (probe-4B family) — the
+# Fresh-destination guard: the
 # resolver excludes today, so a sequential same-day rerun after a
 # morning full/partial would resolve YESTERDAY as prior and this cp
 # would overwrite today's fresh research with the stale copy. A
@@ -299,9 +298,8 @@ if [ "$SKIP_COPY" = "yes" ]; then
   echo "[research-industry] SKIP no_op copy: destination already holds TODAY's fresh full/partial artifact (fresh-destination guard)." >&2
 else
 cp "$PRIOR_DIR/industry_analysis.json" "$REPORT_DIR/industry_analysis.json"
-# Closing round-3: the byte-for-byte copy carried the PRIOR run's
-# analysis_date / research_mode — the Aug-3 human deliverable rendered
-# "Aug 1 / full" as if it described the current run. Rewrite meta to
+# The byte-for-byte copy carries the PRIOR run's analysis_date /
+# research_mode, which would describe this run wrongly. Rewrite meta to
 # THIS run's identity; the copied ANALYSIS content keeps its true
 # vintage via prior_source_date.
 "$PYBIN" -c "
@@ -310,8 +308,7 @@ from scripts.delta.calendar import session_et
 p = pathlib.Path('$REPORT_DIR/industry_analysis.json')
 doc = json.loads(p.read_text(encoding='utf-8'))
 m = doc.get('meta') or {}
-# Closing round-12 F1: preserve the ORIGINAL refresh vintage through
-# no_op chains (probe-4H semantics) — a no_op copying a no_op keeps the
+# Preserve the ORIGINAL refresh vintage through no_op chains: a no_op copying a no_op keeps the
 # TRUE full/partial date, so decide_tier's 21/90-day valves fire.
 _bn = os.path.basename('$PRIOR_DIR')
 if m.get('research_mode') == 'no_op' and m.get('prior_source_date'):
@@ -368,9 +365,8 @@ ctx = {
     'sector_etf': {'symbol': etf['etf'], 'proxy_note': etf['proxy_note']},
     'user_force_refresh': state['force_refresh'],
 }
-# Peripheral probe 2026-08-03: the prompt consumes prior candidate_tickers
-# as 'prior_candidates_hint' but this context never carried it — every
-# partial refresh silently started selection without the prior universe.
+# The prompt reads prior candidate_tickers as 'prior_candidates_hint'; without
+# it a partial refresh starts selection without the prior universe.
 hint = []
 if prior:
     pp = pathlib.Path(prior) / 'industry_analysis.json'
@@ -385,7 +381,7 @@ ctx['prior_candidates_hint'] = hint
 pathlib.Path('$REPORT_DIR/.tier_context.json').write_text(
     json.dumps(ctx, indent=2), encoding='utf-8')
 "
-# Clear the stale destination BEFORE dispatching (round-37, same family as
+# Clear the stale destination BEFORE dispatching (as with
 # the thesis events clear and the summary.md clear below): the session dir
 # is reused on a sequential same-day rerun, so if the agent fails to write,
 # a leftover MORNING industry_analysis.json would be stamped + validated +
@@ -406,7 +402,10 @@ this shell's variables nor its cwd; `.json` writes are allowed for subagents).
 Agent MUST have WebSearch access — its prompt carries a fail-closed
 preflight (one real WebSearch call before any research; host lacks the
 tool → the agent reports `cannot complete: host lacks WebSearch`, and
-this skill must STOP rather than proceed from model memory). Must produce
+this skill must STOP rather than proceed from model memory). On
+`cannot complete: WebSearch budget used up`, STOP too and
+tell the user how the host says to get more searches (often a new message),
+then to run the same command again. Must produce
 `industry_analysis.json` matching
 `scripts/schemas/industry_analysis.py`. The hard constraints in
 `<captured-abs-ROOT>/rules/research-industry.md` (universe, source tags,
@@ -443,12 +442,12 @@ fi
 "$PYBIN" -c "
 import json, pathlib, sys
 from scripts.schemas.industry_analysis import load_industry_analysis
-# Closing round-11: bind the artifact to THIS run's identity — a
+# Bind the artifact to THIS run's identity — a
 # schema-valid artifact carrying another context's slug/mode (LLM
 # cross-wire) previously validated and was published under the
 # requested slug's directory.
 state = json.loads(pathlib.Path('$REPORT_DIR/.run_state.json').read_text(encoding='utf-8'))
-# Closing round-32: when a no_op run's fresh-destination guard KEPT
+# When a no_op run's fresh-destination guard KEPT
 # today's morning full/partial artifact, that artifact legitimately
 # declares its own mode — binding it to this run's 'no_op' tier
 # deterministically failed and the failure handler then stamped the
@@ -478,7 +477,7 @@ except Exception as e:
 On validation failure, re-dispatch the agent with the SchemaError message
 inlined (unbound-WebSearch-tag errors mean the agent must re-emit with
 real urls + access dates — never invent them). Up to 2 retries; on 3rd
-failure, surface the error and STOP. (Closing round-30: the failure
+failure, surface the error and STOP. (The failure
 handler above was ASKED to stamp `run_meta.industry --no-completed` — that
 command is guarded so it cannot mask the validation error, which also means
 it may itself have failed: check its own stderr before retrying. The agent's
@@ -496,7 +495,7 @@ PYBIN="$PWD/.venv/bin/python"; [ -x "$PYBIN" ] || PYBIN="$PWD/.venv/Scripts/pyth
 "$PYBIN" -m scripts.clear_stale "<resolved-REPORT_DIR>/summary.md" || exit 1
 ```
 
-(closing round-15 F3: the session dir is reused, so on a sequential
+(The session dir is reused, so on a sequential
 same-day rerun the nonempty-only gate below would accept the MORNING
 run's summary if the subagent misses its write; with the file cleared,
 a missed write fails the gate loudly instead).

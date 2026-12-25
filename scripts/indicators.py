@@ -304,7 +304,7 @@ def _calc_bollinger(
     Uses sample std dev (n-1).
     Squeeze uses dynamic comparison: current bandwidth < 75% of prior-period
     bandwidth. Requires len(closes) >= 2 * period for prior-period reference.
-    If insufficient history, squeeze=False.
+    With fewer closes there is no reference: squeeze=None (unknown).
     """
     if num_std <= 0:
         # Round-17 review: null bands must not assert squeeze=False /
@@ -364,7 +364,8 @@ def _calc_bollinger(
         middle_r = round(middle, 6)  # price level — 6dp so sub-$1 names keep structure (probe-2 D3)
         return {
             'upper': middle_r, 'middle': middle_r, 'lower': middle_r,
-            'width_pct': 0.0, 'pct_b': 0.5, 'squeeze': True,
+            'width_pct': 0.0, 'pct_b': 0.5,
+            'squeeze': True if len(closes) >= 2 * period else None,
             'position': 'middle',
         }
 
@@ -378,8 +379,9 @@ def _calc_bollinger(
 
     # Dynamic squeeze: current bandwidth < 75% of prior-period bandwidth
     # Requires 2 * period data points for a valid prior-period reference
-    squeeze = False
+    squeeze = None
     if len(closes) >= 2 * period:
+        squeeze = False
         prev_window = closes[-(2 * period):-period]
         prev_middle = sum(prev_window) / period
         prev_variance = sum((x - prev_middle) ** 2 for x in prev_window) / (period - 1)
@@ -875,7 +877,13 @@ def calc_volume(
             vol_ratio_5d_20d = round(vol_recent_avg / vol_prior_avg, 2)
             vol_expanding = vol_recent_avg > vol_prior_avg * 1.1
             vol_contracting = vol_recent_avg < vol_prior_avg * 0.9
-            if price_change > 0 and vol_expanding:
+            # Under half of the average daily move the sign is noise: BKNG
+            # -0.10% read `distribution`, and +0.10% would have read
+            # `bullish_confirmation` (feedback 2026-12-22; 11 of 74 labels).
+            daily = [abs(closes[i] - closes[i - 1]) for i in range(n - 20, n)]
+            if abs(price_change) < 0.5 * sum(daily) / 20:
+                price_volume_rel = 'neutral'
+            elif price_change > 0 and vol_expanding:
                 price_volume_rel = 'bullish_confirmation'
             elif price_change > 0 and vol_contracting:
                 price_volume_rel = 'bearish_divergence'

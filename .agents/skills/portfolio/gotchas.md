@@ -3,18 +3,21 @@
 ## Delta Era
 
 ### Staleness classifier is cheap-read, not a probe
-`scripts.delta.portfolio_classify` uses days-since heuristics (BQ ≥14
-days → stale_bq, thesis >7 days → stale_thesis) PLUS a stored-artifact
-read: a BQ whose own run lost important data also classifies `stale_bq`
+`scripts.delta.portfolio_classify` uses days-since heuristics (last FULL
+BQ ≥14 days → stale_bq, and a later partial or no_op does not reset it;
+thesis >7 days → stale_thesis) PLUS a stored-artifact read: a BQ whose
+own run lost important data also classifies `stale_bq`
 (`bq_degradation_state`, read off the artifact's `degraded_categories` /
-its run's `data/00_validation.json`). So `stale_bq` has two causes and
-the state alone does not say which. It still does NOT run a
+its run's `data/00_validation.json`), and so does a ticker with a thesis
+and no valid full BQ. The 14 days count only with a thesis too: a clean BQ
+without one is `bq_only` at any age. So `stale_bq` has three causes and the
+state alone does not say which. It still does NOT run a
 real probe or fetch data. The actual probe happens only when the user
 approves a cascade — that's where `decide_bq_tier` runs with live
 signals.
 
 ### Alphabetical sequential order is deliberate
-Step 3.5 batch refresh runs cascades in alphabetical ticker order,
+Step 3 batch refresh runs cascades in alphabetical ticker order,
 sequentially (not parallel). Reasons:
 - Predictable log output for debugging
 - Easier to interrupt partway without racing state

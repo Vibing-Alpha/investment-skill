@@ -33,17 +33,15 @@ A news item is MATERIAL if and only if:
    Two things about `source` you cannot work out from the field itself:
    it names the **carrier, not the originator** — `Finnhub:Yahoo` on a body
    that opens "CNBC reported…" is Yahoo carrying CNBC, so the label alone
-   settles path (a) no better than it settles independence; and when the
-   articles carry a `Finnhub:` prefix on their `source` (the fallback feed
-   stamps every one of them), **path (a) cannot fire at all on that batch** —
-   judge it on (b) and (c) and do not read the absence of whitelisted
-   carriers as a signal about the news. Detect it from the ARTICLE labels,
-   which every file has; do not look for a feed-level key, because the news
-   file often has none. On the primary feed a whitelisted carrier is
+   settles path (a) no better than it settles independence; and when an
+   article carries a `Finnhub:` prefix on its `source`, **path (a) cannot fire
+   for that row** — judge it on (b) and (c) and do not read the absence of
+   whitelisted carriers as a signal about the news. One window mixes such rows
+   with primary-feed and `SEC EDGAR` rows, so decide this row by row. On the primary feed a whitelisted carrier is
    possible but uncommon, and `source` there is sometimes a display name
    (`Yahoo Finance`) and sometimes a bare hostname
-   (`au.finance.yahoo.com`) — treat those as the SAME publisher when you
-   count outlets for (b).
+   (`au.finance.yahoo.com`) — treat those, and `Finnhub:Yahoo`, as the SAME
+   publisher when you count outlets for (b).
    AND
 2. **Content** references the company name or ticker, AND
 3. **Content** matches at least one of these categories:
@@ -65,35 +63,60 @@ ONE outlet, so re-posts cannot supply the >=2 of path 1(b). It does NOT mean a
 re-posted event is not an event: a syndicated report of a real acquisition is
 still a real acquisition, and if its category is material and its independence
 unsettleable, 1(c) applies and it is MATERIAL. Do not read this line as a
-blanket "aggregator = ignore" — on the Finnhub fallback feed that is the whole
-batch.
+blanket "aggregator = ignore" — most rows of a window come from aggregators.
 
 ## Input
 
 You will receive:
+- `ticker`: the SUBJECT company.
 - `since_date`: ISO date (YYYY-MM-DD)
 - `session_date`: ISO date (YYYY-MM-DD) — the trading SESSION this run is
   analysing (the last completed ET session, `scripts.delta.calendar.session_et`).
   It is NOT the calendar date, and on a weekend or holiday it is several
   days earlier.
 - `fetch_timestamp`: ISO timestamp of the fetch that produced these articles,
-  taken from `00_validation.json:validated_at`. You are GIVEN it because you
-  cannot observe it: the news file itself carries only `{company, news}`.
-  With `session_date`, it is the whole basis for `fetch_timestamp_today`
+  taken from the window file. With `session_date`, it is the whole basis for `fetch_timestamp_today`
   below.
-- `articles`: list of `{title, source, published_at, summary, url}` objects
-  (a `sentiment` field may also be present; ignore it). On a titles-only
-  batch `url` is often the ONLY thing that answers carrier-vs-originator —
-  a `source` of `TradingView` with a url of
+- `articles`: list of `{n, title, source, published_at, summary, url}` objects;
+  `n` numbers the rows from 1;
+  when a window holds over 200 news articles, the `summary` of each is cut to
+  200 characters, with ` [cut]` at the end, and they carry no `url`; a `summary`
+  of up to 200 characters stays whole, without the mark. Classify a
+  news row marked `[cut]` from what it shows; only a filing is excluded for that
+  mark. A news `summary` of exactly 500 characters may have been cut there
+  without a mark.
+  A filing's `summary` is a list of the parts of one text, and it is never
+  cut for the size of the window (a `sentiment` field may also be present;
+  ignore it). On a row without a summary, `url`, when there is one, is often
+  the ONLY thing that answers carrier-vs-originator — a `source` of
+  `TradingView` with a url of
   `tradingview.com/news/gurufocus:…` is TradingView carrying GuruFocus.
   Use it as evidence for that question; it is NOT a source of facts about
   the company.
   The window is `published_at >= since_date` (INCLUSIVE, spec §6.3 as
   amended by probe 4E — timestamps are date-truncated, so a strict `>`
   permanently dropped material news published later on the prior run's
-  own date). If the list was not pre-filtered, apply the window yourself:
-  IGNORE articles dated strictly BEFORE since_date; KEEP articles dated
-  on since_date or later.
+  own date). The producer has already applied it.
+
+Read EVERY article. A large file comes in pages: read on until the end of the
+`articles` list.
+
+Rows with source `SEC EDGAR` are official filings: path (a) holds. "files"
+means the company filed it. "filed by or about" means the
+company is the filer or the subject: read the excerpt to see which, then apply
+"Whose event" below as for any row. When the excerpt does not show it, and that
+decides materiality, the event is unknown and the row goes to `excluded_count`
+under the rule that follows.
+Judge such a row from its title and excerpt; an item name or an exhibit title
+that names the event is enough. When neither says what happened (only a cover,
+a signature, a bare "Exhibit 99.1 - Press Release", or a generic Item 7.01 /
+8.01 text that stops before the event), the event is unknown: count the row in
+`excluded_count`, never as low signal, and the run re-analyses. A filing can
+report several events, and `[cut]` at the end of an excerpt means that text is
+missing from it (in an 8-K, from the note before its items or from any item).
+When nothing in the title or the excerpt of such a row is material, the rest is
+unknown: count the row in `excluded_count` too. This takes precedence over every
+rule below that sends an unsettled title, category or company to low signal.
 
 ## Output
 
@@ -161,11 +184,15 @@ commentary, a marketing release.)
 
 - `material_count` and `low_signal_count` count **only articles you actually
   classified**. Every classified article lands in exactly one of them.
-- `total_articles` counts **every article you were given**, classified or not.
-- `excluded_count` counts every article you did NOT classify, for ANY reason:
-  dated strictly before `since_date`, **or** carrying a `published_at` you
+- `total_articles` counts **every article you read in the file**, classified or
+  not. When you read every row from 1 on, it is the `n` of the last one. When you could
+  not read the whole file, report the number you did read: a mismatch is a correct,
+  useful answer, and the run re-analyses. Never write an `n` you did not read up to.
+- `excluded_count` counts every article you read but did NOT classify, for ANY
+  reason: dated strictly before `since_date`, carrying a `published_at` you
   could not read as a date at all (a real one: a US-style `MM/DD/YYYY`
-  string where the feed contracts for ISO). The bucket is
+  string where the feed contracts for ISO), or a `SEC EDGAR` row whose event
+  is unknown (see Input). The bucket is
   deliberately "everything else" — with a narrower one an article you were
   right to skip belongs to no bucket, and a fully correct output then fails
   the identity below and costs the run a needless re-analysis.
@@ -180,11 +207,9 @@ the sum work. (Before this bucket existed, a real run emitted
 every field and impossible for a consumer to add up, because the scopes were
 never stated.)
 
-**If the caller already pre-filtered the list**, `excluded_count` is `0` and
-`total_articles` is the length of what you received — report what YOU were
-given, never a guess at what was filtered out upstream. (The programmatic
-entry point `scripts.delta.materiality.prepare_classifier_input` applies the
-window itself; the SKILL dispatch path hands you the raw news file.)
+**The producer already pre-filtered the list**: every article is dated inside
+the window. So only a `SEC EDGAR` row whose event is unknown belongs in
+`excluded_count`; classify every other article you read.
 
 ### Health gate
 
@@ -223,8 +248,8 @@ much: on a titles-only batch the labels are typically non-whitelisted, so the
 whitelist half is the USELESS half, and path (b) is not merely hard but
 structurally impossible whenever no two articles report the same event (ten
 articles, ten stories — measured on a real GOOG batch). When both (a) and (b)
-are unavailable by the shape of the batch rather than by judgement, the work is
-done by test 3's CATEGORY question against the title, and by 1(c). Say so in
+are unavailable for a row, because of what the row carries rather than by
+judgement, the work is done by test 3's CATEGORY question against the title, and by 1(c). Say so in
 `reason` rather than implying you weighed a source path that could not fire. It does NOT
 answer the corroboration half, which asks whether two reports are
 INDEPENDENT, and two different publisher names are not evidence of that:
@@ -247,12 +272,9 @@ re-post of a story nobody else carries. Note the two different unknowns: an
 unresolved SOURCE on a clearly material event goes to material (1c), while
 an unclear CATEGORY or company stays low-signal — you cannot conservatively
 escalate an event you cannot identify. This is the common
-case, not a corner — but note HOW it is common: empty summaries come a
-whole batch at a time, not article by article. Across the stored runs most
-batches have no summary bodies at all and a minority have them on every
-article; a batch split down the middle is rare. So expect either "titles
-only" or "full bodies", and do not plan for a percentage. Where bodies ARE
-present they help with category and company, and they are also what reveals
+case, not a corner: one window mixes rows with and without a summary (filings
+carry an excerpt, many news rows carry none), so look at each row. Where a body
+IS present it helps with category and company, and it is also what reveals
 a whitelisted originator behind a non-whitelisted carrier — which is a
 reason to look, not a licence to treat the carrier as whitelisted. A rule
 that let publisher labels alone clear path (b) would turn three re-posts of

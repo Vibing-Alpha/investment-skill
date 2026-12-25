@@ -73,7 +73,7 @@ class BqMeta:
     validation_status: str | None = None
     # Scoped to what the RUN THAT STAMPED IT attempted, not to the full
     # category set: a SKIPPED category is not degraded, so anything the run
-    # never fetched cannot appear here. On a `no_op` there is no Step 4.5
+    # never fetched cannot appear here. On a `no_op` there is no two-phase
     # merge, so the list is derived from the probe-scope validation alone —
     # which skips `filing` (critical) and `institutional`, measured on the
     # stored corpus. Read a non-empty list as "at least these"; do not read an
@@ -118,8 +118,8 @@ class BqAnalysis:
     # Deterministic mixed-currency detector marker, propagated from
     # 02_financial_data.json by assemble.py ONLY when a foreign-ADR feed
     # returned a field-level USD/native mix (status "mixed_unrepairable" /
-    # "repaired"). Absent ⇒ USD-native (fetch persists it only on the mixed
-    # path). Inner contents are consumer-loose (mirrors `synthesis`): the
+    # "repaired"). Absent ⇒ no mix found (fetch persists it only on the mixed
+    # path; clean rows may be in any one currency). Inner contents are consumer-loose (mirrors `synthesis`): the
     # detector owns the shape. Typed here — not just raw-JSON — so loader-based
     # consumers (e.g. scripts/portfolio_log.py) can gate on corrupted financials
     # instead of trusting synthesis prose.
@@ -336,7 +336,7 @@ def validate_bq_analysis(data: Mapping[str, Any]) -> BqAnalysis:
     )
 
     # Probe-2 review round-14: structural floor for the synthesis section —
-    # exactly the fields /portfolio consumes (portfolio SKILL Step 3 reads
+    # exactly the fields /portfolio consumes (scripts.portfolio_step reads
     # watchlist_recommendation/conviction/thesis/key_strengths/key_risks/
     # catalyst_calendar). A plausible PARTIAL synthesis previously validated
     # with the decision-driving fields absent. Not gated on the websearch

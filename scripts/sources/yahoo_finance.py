@@ -1562,8 +1562,11 @@ def yfinance_fill_analyst_estimates(  # adapter-helper-ok: fill helper; DL3 deci
             # applied to the nested price_targets.currency below.
             _cur = "JPY" if native_ticker.upper().endswith(".T") else "UNKNOWN"
         existing_estimates["quote_currency"] = _cur
-        _stmt_cur = normalize_currency(native_info.get("financialCurrency")) or "UNKNOWN"
-        existing_estimates["statement_currency"] = _stmt_cur
+        # Consensus rows already here came from another provider, whose currency
+        # this listing does not name: fetch labels those at the save.
+        if not existing_estimates.get("estimates"):
+            _stmt_cur = normalize_currency(native_info.get("financialCurrency")) or "UNKNOWN"
+            existing_estimates["statement_currency"] = _stmt_cur
 
         # Price targets
         try:

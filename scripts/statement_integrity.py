@@ -137,6 +137,18 @@ _FILER_CIK_RE = re.compile(r"/edgar/data/0*(\d+)/")
 # `gap_pct_of_revenue` stays the plain revenue share.
 _NI_BRIDGE_GAP_SHARE_OF_REVENUE = 0.20
 
+# A quarter whose non-operating result is over half its operating income AND
+# over a fifth of revenue: large enough to move its net income and any P/E
+# summing it (GOOG 2026-Q1/Q2: 37.7B and 98.0B against 40B of operating
+# income halved the trailing P/E). The size is a fact; whether the item recurs
+# is not known from the row. Both tests: the first alone fires on a
+# break-even operating line, the second alone on a normal treasury book.
+_NONOP_SHARE_OF_OPERATING_INCOME = 0.50
+_NONOP_SHARE_OF_REVENUE = 0.20
+
+# Rounding room when debt fields of one row are compared.
+_DEBT_TOLERANCE = 0.01
+
 
 def _finite(v: Any) -> Optional[float]:
     """Finite float, else None. Booleans are REJECTED, not coerced: a bool in
@@ -567,14 +579,13 @@ def _detect_net_income_bridge_gaps(payload: Mapping) -> tuple:
 
     Returns (gaps, coverage). Coverage counts the rows the bridge could not
     compute: FMP-fallback rows carry no `nonoperating_income_expense`, and on
-    a `mixed_unrepairable` currency set the components are in different
+    rows converted in part (`_mixes_currencies`) the components are in different
     currencies — an empty `gaps` must not read as "checked, clean" there.
     """
     out: List[Dict] = []
     rows = [r for r in _chronological(_dict_rows(payload, "income_statements"))
             if _as_date(r.get("report_period")) is not None]
-    ccy = payload.get("currency_consistency")
-    if isinstance(ccy, Mapping) and ccy.get("status") == "mixed_unrepairable":
+    if _mixes_currencies(payload):
         return [], _bridge_coverage(0, len(rows), mixed_currency=True)
     from scripts.schemas.quarter_window import row_matches_period
     checked = 0
@@ -638,8 +649,8 @@ def _bridge_coverage(checked: int, unchecked: int, *,
         "rows_checked": checked,
         "rows_unchecked": unchecked,
         "note": (
-            ("Statement rows mix currencies (`currency_consistency` is "
-             "`mixed_unrepairable`), so no row's bridge was computed. "
+            ("Statement rows mix currencies (converted to USD in part), so "
+             "no row's bridge was computed. "
              if mixed_currency else "")
             + "`rows_unchecked` rows are rows not known to be quarterly, "
             "rows without positive "
@@ -724,11 +735,8 @@ def _detect_debt_field_dropouts(payload: Mapping) -> List[Dict]:
     if last is None or last[1] == 0:
         return []
 
-    # mixed_unrepairable: total_debt is USD (H-block), the liabilities
-    # columns are native — their residual has no currency to state.
-    ccy = payload.get("currency_consistency")
-    mixed_currency = (isinstance(ccy, Mapping)
-                      and ccy.get("status") == "mixed_unrepairable")
+    # On such rows total_debt is USD and the liabilities columns are native: their residual has no currency to state.
+    mixed_currency = _mixes_currencies(payload)
 
     def _unallocated(r):
         tl, cl, ncl = (_finite(r.get(f)) for f in (
@@ -766,6 +774,145 @@ def _detect_debt_field_dropouts(payload: Mapping) -> List[Dict]:
     }]
 
 
+def _mixes_currencies(payload: Mapping) -> bool:
+    """Files written before 2026-12-25: the fetch layer's ADR step converted
+    some columns of a saved row and tagged the whole row USD.
+    `currency_consistency` says how that ended, but its detector needs a gross
+    profit: for a bank or an insurer it says nothing, and only the row tag is
+    left."""
+    ccy = payload.get("currency_consistency")
+    status = ccy.get("status") if isinstance(ccy, Mapping) else None
+    if status == "repaired":
+        return False
+    return status == "mixed_unrepairable" or any(
+        r.get("_pre_conversion_currency")  # pre-conversion-currency-read-ok: a check that must not compare two currencies; reads no amount
+        for family in ("income_statements", "balance_sheets")
+        for r in _dict_rows(payload, family))
+
+
+def debt_contradictions(payload: Mapping) -> List[Dict]:
+    """Balance rows whose debt fields cannot all be true, one entry per row
+    period, with the amount in dispute. Also read by `historical_multiples`,
+    which withholds EV multiples when the amount is material.
+
+    Three kinds (corpus, 2026-12-23): `sum` — ATI's `total_debt` 33M equals
+    its current part while `non_current_debt` says 1,795M (a total ABOVE its
+    parts is no conflict: Yahoo's and FMP's total counts leases, 23bn of WMT's
+    74bn, and their parts do not); `non_current_missing` — ATI's next row has
+    that field null, still with `total_debt` equal to the current part, and its
+    other liabilities did not fall by it on any later row of the same registrant
+    (growth of the current debt releases nothing: new short-term borrowing looks
+    the same as debt that fell due);
+    `exceeds_liabilities` — non-current debt above ALL non-current
+    liabilities (BKNG, MRAAY), of which only the excess is provable.
+    """
+    if _mixes_currencies(payload):
+        return []
+    # Sorted by content first: among rows of one date, input order decides nothing.
+    rows = [r for r in _chronological(
+                sorted(_dict_rows(payload, "balance_sheets"), key=repr))
+            if _as_date(r.get("report_period")) is not None]
+
+    def _non_current_liabilities(r):
+        tl = _finite(r.get("total_liabilities"))
+        cl = _finite(r.get("current_liabilities"))
+        return None if tl is None or cl is None else tl - cl
+
+    worst: Dict[str, Dict] = {}
+    for r in rows:
+        total = _finite(r.get("total_debt"))
+        current = _finite(r.get("current_debt"))
+        non_current = _finite(r.get("non_current_debt"))
+        room = _non_current_liabilities(r)
+        found = []
+        if None not in (total, current, non_current):
+            parts = current + non_current
+            if parts - total > _DEBT_TOLERANCE * max(abs(total), abs(parts)):
+                found.append(("sum", parts - total))
+        if (non_current is not None and room is not None and room >= 0
+                and non_current > room * (1 + _DEBT_TOLERANCE)):
+            found.append(("exceeds_liabilities", non_current - room))
+        if (non_current is None and None not in (total, current, room) and room >= 0
+                and abs(total - current) <= _DEBT_TOLERANCE * abs(total)):
+            # (date, non-current debt, other liabilities) up to this date,
+            # without rows known to be another registrant's.
+            day, cik = _as_date(r["report_period"]), _filer_cik(r)
+            own = [(_as_date(x["report_period"]), _finite(x.get("non_current_debt")),
+                    _non_current_liabilities(x))
+                   for x in rows if _as_date(x["report_period"]) <= day
+                   and (cik is None or _filer_cik(x) in (None, cik))]
+            last = max((d for d, debt, _ in own if d < day and debt is not None),
+                       default=None)
+            if last is not None:
+                # A fall on any later row is a repayment: other liabilities
+                # that grow back do not bring the debt back. An amount below
+                # zero is a provider error and proves nothing.
+                lowest = min(left for d, _, left in own
+                             if d > last and left is not None and left >= 0)
+                found += [("non_current_missing", was) for d, was, left in own
+                          if d == last and None not in (was, left)
+                          and was > 0 and left >= 0 and left - lowest < was / 2]
+        found = [f for f in found if math.isfinite(f[1])]
+        if not found:
+            continue
+        kind, amount = max(found, key=lambda f: f[1])
+        rp = r["report_period"]
+        if rp in worst and worst[rp]["disputed_amount"] >= amount:
+            continue
+        worst[rp] = {
+            "report_period": rp, "kind": kind, "disputed_amount": amount,
+            "total_debt": total, "current_debt": current,
+            "non_current_debt": non_current,
+            "non_current_liabilities": room,
+            "note": (
+                "This row's debt fields contradict each other; "
+                "`disputed_amount` is the size of the conflict, in this "
+                "row's currency. When that amount matters to a figure built "
+                "on the debt (net debt, enterprise value, leverage), take the "
+                "debt from the filing, tagged [Filing:], or leave the figure "
+                "out."
+            ),
+        }
+    return list(worst.values())
+
+
+def nonoperating_dominated_quarters(payload: Mapping) -> tuple:
+    """(quarters, coverage): quarters with a non-operating result large
+    against operating income and revenue. Thresholds: `_NONOP_SHARE_OF_*`."""
+    rows = [r for r in _chronological(_dict_rows(payload, "income_statements"))
+            if _as_date(r.get("report_period")) is not None]
+    mixed = _mixes_currencies(payload)
+    from scripts.schemas.quarter_window import row_matches_period
+    out: List[Dict] = []
+    checked = 0
+    for r in rows if not mixed else ():
+        nonop = _finite(r.get("nonoperating_income_expense"))
+        oi = _finite(r.get("operating_income"))
+        rev = _finite(r.get("revenue"))
+        if (not row_matches_period(r, "quarterly")
+                or None in (nonop, oi, rev) or rev <= 0):
+            continue
+        checked += 1
+        if (abs(nonop) <= _NONOP_SHARE_OF_OPERATING_INCOME * abs(oi)
+                or abs(nonop) <= _NONOP_SHARE_OF_REVENUE * rev):
+            continue
+        out.append({
+            "report_period": r["report_period"],
+            "nonoperating_income_expense": nonop,
+            "operating_income": oi,
+            "revenue": rev,
+            "note": (
+                "This quarter carries a non-operating result large against "
+                "its operating income and revenue; net income, EPS, ROE, P/E "
+                "and PEG include it. The size is a fact, whether it recurs is "
+                "not known from the row: find the item in the filing and "
+                "follow scoring-calibration.md §5 before scoring on operating "
+                "income."
+            ),
+        })
+    return out, {"rows_checked": checked, "rows_unchecked": len(rows) - checked}
+
+
 def detect_statement_integrity(
     financial_output: Mapping, *, ticker: str,
 ) -> Dict:
@@ -778,6 +925,8 @@ def detect_statement_integrity(
     if not isinstance(financial_output, Mapping):
         financial_output = {}
     bridge_gaps, bridge_coverage = _detect_net_income_bridge_gaps(
+        financial_output)
+    nonoperating, nonoperating_coverage = nonoperating_dominated_quarters(
         financial_output)
     return {
         # Rows whose `report_period` will not parse, per family. They are
@@ -800,4 +949,7 @@ def detect_statement_integrity(
         "net_income_bridge_gaps": bridge_gaps,
         "net_income_bridge_coverage": bridge_coverage,
         "debt_field_dropouts": _detect_debt_field_dropouts(financial_output),
+        "debt_contradictions": debt_contradictions(financial_output),
+        "nonoperating_dominated_quarters": nonoperating,
+        "nonoperating_coverage": nonoperating_coverage,
     }

@@ -59,6 +59,12 @@ Analyze:
 - Net margin trajectory — improving or compressing?
 - DuPont decomposition: margin × turnover × leverage — which lever drives ROE?
 - SBC impact on real profitability (especially for tech companies)
+- ROIC, when you use it. Quote any ROIC only on a positive denominator, and ROIC
+  itself (growth mode's Book and Core ROIC are other figures) only from the
+  statements: `[Calc: TTM operating_income * (1 - tax rate) / (shareholders_equity +
+  total_debt - cash and short-term investments)]`.
+  `metrics_snapshot.return_on_invested_capital` states
+  no basis and does not follow from them (TMO: 12.4% against 8.4%)
 
 **Pre-profit companies**: Don't automatically score low. Instead assess:
 - Unit economics trajectory (gross margin trend, contribution margin)
@@ -91,7 +97,10 @@ Analyze:
   `metrics_snapshot.peg_ratio` then: it is built on that
   GAAP growth (MSFT: PEG 0.64 on +36% GAAP EPS growth vs +20% operating income).
 - Organic vs acquisition-driven growth
-- Revenue concentration risk (top customer dependency, informed by Revenue Structure)
+- Revenue concentration risk (top customer dependency, informed by Revenue Structure).
+  Search every `05_filing_*.md` extract for customer, distributor and channel
+  partner before you write that concentration is not disclosed (RBRK: Item 1A
+  names three distributors with 68% of revenue)
 - Growth consistency — steady compounding vs lumpy/cyclical
 
 Focus on the QUALITY of growth, not just the rate. 20% growth from
@@ -113,7 +122,10 @@ Why this weight: balance sheet strength determines survivability. A company with
 great margins but crushing debt can still go bankrupt.
 
 Analyze:
-- Debt/equity ratio and net debt position
+- Debt/equity ratio and net debt position. Read borrowing from the change in
+  `total_debt` that acquired debt, conversions and FX do not explain:
+  `issuance_or_repayment_of_debt_securities` can leave out note proceeds (GOOG:
+  -0.8B in a quarter whose debt rose 26.6B)
 - Interest coverage ratio
 - Current ratio / quick ratio
 - Cash runway (especially important for pre-profit companies)
@@ -185,78 +197,54 @@ If the company is an ADR (American Depositary Receipt):
 - Prefer total figures: total revenue, net income, total cash flow
 - Calculate per-share metrics manually if needed: `total / shares_outstanding`
 - Note `"adr_adjusted": true` in evidence when corrections are applied
+- **Statement currency**: read `currency` on the statement rows. When it is not
+  USD, every money field of those rows is in that currency. Ratios and growth
+  between the rows need no conversion. Name the currency beside every amount
+  you quote (`¥3.76T`, never `$3.76T`), and do not set such an amount against
+  a USD figure (market cap, price, a USD guidance).
 - **Currency-repaired statements**: if `02_financial_data.json` carries a
   `currency_consistency` block with `status: "repaired"`, the listed
   `converted_fields` were FX-derived from the implied rate (the FDS feed
   returned a USD/native mix under a "USD" label). Tag those values as
   `[Calc: native ÷ implied_fx]`, NOT `[API: ...]`, and surface the conversion
   basis in evidence.
-- **`status: "mixed_unrepairable"` — DO NOT compute ratios from the rows.**
-  This is a trap. On this path the statement rows are left PARTIALLY
-  converted: only the valuation correction's own field set was converted to
-  USD (`scripts/adr/correct.py` `ADR_CORRECT_MONEY_FIELDS`; MRAAY and KYOCY
-  both match it — `interest_expense`, `current_debt` and `non_current_debt`
-  stay native). Before treating ANY field as already-USD, still VERIFY it by
-  magnitude against `currency_consistency.detector.implied_fx`:
-  a native field (e.g. JPY at ~150/USD) is ~10²–10³× its USD value, so a
-  `revenue` near a few billion sitting beside a `cost_of_revenue` in the
-  hundreds of billions means cost_of_revenue is still native. Trust the
-  magnitude check over the list when they disagree. The converted set is,
-  per statement family:
-  - **income statement**: `revenue` (and its `total_revenue` alias),
-    `operating_income`, `net_income`
-  - **balance sheet**: `cash_and_equivalents`, `total_debt`, `shareholders_equity`
-  - **cash-flow statement**: `net_cash_flow_from_operations`,
-    `depreciation_and_amortization`, `capital_expenditure`
-
-  EVERY other money field stays in the native currency — including
-  `cost_of_revenue`, `gross_profit`, `ebit`, `ebitda`, `income_tax_expense`,
-  `research_and_development`, `total_assets`, `total_liabilities`,
-  `current_investments`, and (watch out) the cash-flow statement's
-  `free_cash_flow` and its `net_income`. NOTE the per-statement scope:
-  `net_income` is USD on the income statement but native on the cash-flow
-  statement; and `free_cash_flow` is native even though its components
-  (OCF, capex) are USD — so an `FCF/revenue` margin off the raw `free_cash_flow`
-  field is mixed, while `(OCF − capex)/revenue` is consistent USD.
-  Yet every row is still tagged `currency: "USD"` (that tag is load-bearing
-  for downstream FX producers; it does NOT mean the whole row is USD).
-  Therefore any cross-field ratio you compute from these raw rows is
-  currency-MIXED and WRONG — e.g. `gross_profit_native / revenue_usd`
-  understates gross margin by the FX factor (a real IFNNY case: computed
-  33.8% vs true ~38.7%). The same trap hits operating margin, current ratio,
-  cash ratio, FCF margin, and `total_liabilities/equity`. So: **do not compute
-  or report margins / leverage / liquidity ratios straight from the statement
-  rows on this path.** Prefer company-reported figures (latest 10-K/20-F/press
-  release via filings or WebSearch), tagged `[Filing: …]` / `[WebSearch: …]`.
-  If you must derive a ratio from the rows, first put numerator and
-  denominator on ONE currency basis using
-  `currency_consistency.detector.implied_fx` (the native-per-USD rate — same
-  approach as the industry dimension) and tag the explicit direction, e.g.
-  `[Calc: native_field ÷ implied_fx → USD]` or
-  `[Calc: usd_field × implied_fx → native]`. Even a single field's YoY/QoQ
-  direction is NOT currency-invariant on these rows: one field's currency
-  basis can change between quarters (a native-scale quarter beside USD-scale
-  ones reads as a collapse or a recovery). Corroborate any load-bearing
-  trajectory against a company-reported period or annual total, and mark it
-  `unknown` when no comparable total exists; flag the limitation in
-  `red_flags` + `data_quality_caveats`. See `currency_consistency.partial_conversion_warning`
-  in the artifact.
+- **`status: "mixed_unrepairable"` — do not compute margins, leverage or
+  liquidity ratios straight from the statement rows.** Each row carries one
+  `currency` tag that some of its amounts contradict, and the file does not say
+  which. A ratio across two currencies is wrong by the FX factor (IFNNY: gross
+  margin 33.8% computed, ~38.7% true).
+  - Prefer company-reported figures (latest 10-K/20-F/press release), tagged
+    `[Filing: …]` / `[WebSearch: …]`.
+  - If you must derive a ratio from the rows, find each field's currency by
+    magnitude against `currency_consistency.detector.implied_fx` (native per
+    USD: at ~150 a yen field is ~150× its USD value), put both on ONE basis and
+    tag the direction: `[Calc: native_field ÷ implied_fx → USD]` or
+    `[Calc: usd_field × implied_fx → native]`. Do this only when the rows are
+    tagged USD. Under any other tag `implied_fx` is not an exchange rate: use a
+    company-reported figure.
+  - Even a single field's YoY/QoQ direction is NOT currency-invariant on these
+    rows: one field's currency basis can change between quarters (a
+    native-scale quarter beside USD-scale ones reads as a collapse or a
+    recovery). Corroborate any load-bearing trajectory against a
+    company-reported period or annual total, and mark it `unknown` when no
+    comparable total exists.
+  - State the limitation in `data_quality_caveats`.
 
 ### Impossible debt — sanity-check before using leverage
 
 `current_debt` and `total_debt` are SUBSETS of `total_liabilities`, so either
-one EXCEEDING `total_liabilities` is physically impossible. Before computing any
+one EXCEEDING `total_liabilities` is physically impossible. Before computing ROIC or any
 leverage / coverage figure (`total_debt/equity`, debt/EBITDA, interest
 coverage), check `current_debt ≤ total_liabilities` and `total_debt ≤
 total_liabilities`. If violated (e.g. the observed LITE case: `current_debt`
 6,477M vs `total_liabilities` 4,054M, while assets = liabilities + equity still
 held — so the main table looked fine), the debt figure is UNRELIABLE — it is
 either:
-- an upstream data error (USD-domestic name) → do NOT compute leverage from it;
+- an upstream data error (USD-domestic name) → do NOT compute leverage or ROIC from it;
   null/skip the leverage ratios, note it in `data_quality_caveats`, and source
   the real debt from the filing / WebSearch if it is material to the score; or
-- a currency mismatch (foreign issuer whose statements are only partially
-  FX-converted — see the mixed-currency rule above): the comparison itself is
+- a currency mismatch (foreign issuer whose rows mix two currencies
+  — see the `mixed_unrepairable` rule above): the comparison itself is
   cross-currency, so re-check on one currency basis before concluding, and treat
   per that rule.
 
@@ -394,6 +382,24 @@ liabilities (PL: 449.5M, its convertible), computed from the registrant's own
 rows on the latest date when it has any; null when it cannot be computed or
 those rows disagree — unknown, not zero.
 
+**`debt_contradictions`** — balance rows whose debt fields cannot all be true
+(`kind`; `disputed_amount` is the size of the conflict, in the row's currency).
+An amount small against `total_assets` needs only a caveat. Otherwise do not use
+that row's `total_debt`, or net debt, leverage, interest-bearing debt trends or
+`metrics_snapshot` debt ratios built on it: take the debt from the filing
+(`[Filing:]`) or mark leverage `unknown`.
+
+**`nonoperating_dominated_quarters`** — quarters with a non-operating result
+large against operating income and revenue; whether it recurs is not known. ROE,
+net margin, EPS growth, P/E and PEG over the quarter include it. Find the item
+in the filing and follow `references/scoring-calibration.md` §5 before scoring
+on operating income.
+
+**`nonoperating_coverage`** — `rows_unchecked` rows lack a required value
+(non-operating line, operating income, positive revenue), are not known to be
+quarterly, or sit in a mixed-currency set. A non-zero count means an empty
+`nonoperating_dominated_quarters` is NOT evidence those rows are clean.
+
 **`undateable_rows`** — per family, how many rows carry a `report_period`
 that will not parse. Those rows are excluded from every dated check above —
 signs, snapshot lag, the net-income bridge, debt dropouts (a row that cannot
@@ -417,7 +423,7 @@ Write a JSON file with this structure:
 {
   "dimension": "fundamental",
   "ticker": "AAPL",
-  "overall": 7.5,
+  "overall": 7.55,
   "sub_scores": {
     "profitability": {"score": 8, "weight": 30},
     "growth_quality": {"score": 7, "weight": 25},
@@ -455,8 +461,8 @@ Write a JSON file with this structure:
 }
 ```
 
-`data_quality_caveats` and `red_flags` are lists of strings, each ending in its
-source tag; write `[]` when there are none.
+`data_quality_caveats` and `red_flags` are lists of strings; write `[]` when
+there are none. A red flag, and a caveat that states a number, ends in its source tag.
 
 ## Critical Rules
 
@@ -475,14 +481,16 @@ bracket; write adjacent tags: `[Calc: a / b = c, from 02_financial_data, <field>
 - Before writing a universal characterization of an enumerated series
   ("consecutive accelerating", "every quarter improved"), check each member;
   if any step breaks the pattern, name the exception instead of universalizing
-- Use API data as primary source; WebSearch only when API is insufficient. Any
+- Use API data as primary source; WebSearch only when API is insufficient,
+  at most 5 WebSearch calls in total. Any
   WebSearch-sourced claim must use the bound tag form
   `[WebSearch: <outlet>, <url>, accessed <YYYY-MM-DD>]` (real search behind it —
   the runtime validator rejects bare `[WebSearch: outlet]` tags on fresh runs).
   The outlet is the publisher's name only, with no comma (`Reuters`, not
   `Reuters, Inc.` — the validator ends the outlet at the first comma); one space
   after each comma.
-  If the host offers no WebSearch tool, OMIT the claim or use a Filing source —
-  never fabricate a WebSearch citation from memory.
+  If the host offers no WebSearch tool, or the turn's search budget is spent,
+  OMIT the claim or use a Filing source — never fabricate a WebSearch citation
+  from memory.
 - Do not reference or depend on the stock's current price for any scoring
 - Revenue Structure has no score — it is context, not a graded dimension

@@ -1013,12 +1013,14 @@ ADAPTER_ENTRYPOINTS: frozenset[tuple[str, str]] = frozenset({
     # yahoo_finance.py (2)
     ("yahoo_finance", "fetch_yahoo_quote_result"),   # NEW thin wrapper (T8)
     ("yahoo_finance", "fetch_historical_prices"),
-    # sec_edgar.py (3)
+    # sec_edgar.py (4)
     ("sec_edgar", "fetch_filing_from_sec_edgar"),
     ("sec_edgar", "lookup_filing_via_sec_submissions"),
+    ("sec_edgar", "list_filings_since"),
     ("sec_edgar", "fetch_filing_items_from_api"),
-    # fmp.py (8) — filing metadata/date + 2026-05-29 financial-data fallback
+    # fmp.py (9) — filing metadata/date + 2026-05-29 financial-data fallback
     #              + 2026-08-22 ETF identity probe (PR.FMP_ETF_INFO)
+    #              + 2026-12-25 insider trades
     ("fmp", "_fetch_filing_metadata_from_fmp_impl"),
     ("fmp", "_fetch_filing_date_impl"),
     ("fmp", "fetch_financials_from_fmp"),
@@ -1027,6 +1029,7 @@ ADAPTER_ENTRYPOINTS: frozenset[tuple[str, str]] = frozenset({
     ("fmp", "fetch_earnings_from_fmp"),
     ("fmp", "fetch_segmented_revenues_from_fmp"),
     ("fmp", "fetch_etf_info"),
+    ("fmp", "fetch_insider_from_fmp"),
     # adr/detect.py (1) — ISS-098 (Loop8): adr/detect.detect_adr_market_data
     # is a yfinance-calling envelope-returning adapter, structurally
     # equivalent to yahoo_finance.fetch_yahoo_quote_result. Governing it
@@ -1035,8 +1038,8 @@ ADAPTER_ENTRYPOINTS: frozenset[tuple[str, str]] = frozenset({
     # ("detect", ...) stem key has no collision risk).
     ("detect", "detect_adr_market_data"),
     # ISS-024 (Cycle 4): finnhub.fetch_news removed from whitelist.
-    # The real Finnhub fallback is `_fetch_news_finnhub` inside
-    # financial_datasets.py, not this stub. Stub now returns FAILED.
+    # The real Finnhub call is `finnhub_rows` in financial_datasets.py,
+    # not this stub. Stub now returns FAILED.
 })
 
 
@@ -1060,8 +1063,10 @@ HTTP_INFRASTRUCTURE_ALLOWLIST: frozenset[tuple[str, str]] = frozenset({
     # Adapter-internal HTTP helper wrappers
     ("financial_datasets", "_make_request"),        # wraps common.make_request
     ("financial_datasets", "_fd_get_paged"),        # follows next_page_url via _make_request
-    ("financial_datasets", "_fetch_news_finnhub"),  # calls safe_urlopen
+    ("financial_datasets", "finnhub_rows"),         # one company-news range, via safe_http_get_json
     ("sec_edgar", "_resolve_cik"),                  # direct http_get
+    ("sec_edgar", "_fetch_submissions"),            # direct http_get
+    ("sec_edgar", "_filing_excerpt"),               # direct http_get
 })
 
 

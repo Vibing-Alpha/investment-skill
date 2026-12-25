@@ -18,9 +18,11 @@ classifies an artifact into one of four modes:
                                    home for a no-cert artifact whose
                                    `fx_failure_reason` is a NON-FX fail-close
                                    (NON_FX_FAILCLOSE_REASONS, e.g.
-                                   adr_ratio_correction_required) — the
-                                   currency is fine; the fail-close is
-                                   orthogonal to FX state.
+                                   adr_ratio_correction_required): the
+                                   producer stopped before any conversion. The
+                                   mode says what the artifact carries; the
+                                   currency of the statements is `currency` on
+                                   their rows.
   - "post_dl3c_usd_converted"    — `_dl3c_version` present + cert present
                                    with basis=usd_converted; load cert via
                                    load_currency_conversion.
@@ -151,9 +153,10 @@ def dispatch_dl3c_mode(
         #
         # assemble-misclassification fix: route VALUE-aware, not bare key
         # presence. `adr_ratio_correction_required` (the only NON_FX_FAILCLOSE_
-        # REASONS member) is plumbed through `fx_failure_reason` but is
-        # currency-INDEPENDENT — the data is USD-native / already repaired, so
-        # it is `post_dl3c_usd_native`, NOT failed_fx. Mapping it to failed_fx
+        # REASONS member) is plumbed through `fx_failure_reason` but no FX step
+        # failed: the producer stopped before any conversion, and the statement
+        # rows can still be in local currency. So the mode is
+        # `post_dl3c_usd_native`, NOT failed_fx. Mapping it to failed_fx
         # made assemble abort with a misleading "FX conversion failed / add the
         # currency" FATAL when score-business was re-assembled in a dir holding
         # a ratio-unknown ADR's thesis artifacts (MRAAY). Unknown / typo

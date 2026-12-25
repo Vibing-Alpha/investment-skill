@@ -30,8 +30,9 @@ THESIS_FRESHNESS_SLA_DAYS = 7
 # Probe 4F: quote_currency / statement_currency joined the hash — a
 # currency/unit CORRECTION with unchanged numbers previously hashed
 # identically and was classified "unchanged" (stale valuation reuse).
-# Both sides are recomputed from artifacts each run (_estimates_changed),
-# so widening the field set causes no spurious one-time trigger.
+# The BQ tier recomputes both sides from artifacts. events.json keeps its side
+# (`meta.written_from`), so widening the field set
+# reruns each ticker's events in every run of its next session.
 _ESTIMATES_HASHED_FIELDS = (
     "count", "period", "estimates", "yfinance_analyst",
     "quote_currency", "statement_currency",
@@ -163,7 +164,9 @@ class EventsReuseInputs:
     events_schema_version: str
     days_since_last_events_run: int
     user_force_refresh: bool
-    new_quarter_reported: bool  # a new fiscal quarter (newer 02 income-statement period OR 07 earnings report_period) was reported since the prior thesis run → reused (pre-print) events.json predates it → rerun. Mirrors decide_bq_tier's new_financial_period/new_earnings_release full triggers.
+    new_quarter_reported: bool  # a new fiscal quarter (newer 02 income-statement period OR 07 earnings report_period) was reported since the prior events were written → they predate it → rerun. Mirrors decide_bq_tier's new_financial_period/new_earnings_release full triggers.
+    # The prior events record a macro or rating question that no search answered.
+    unsearched: bool = False
 
 
 @dataclass
@@ -177,9 +180,9 @@ class EventsReuseDecision:
 def decide_events_reuse(
     inputs: EventsReuseInputs, current_system_version: str = "8.0"
 ) -> EventsReuseDecision:
-    """Evaluate the 5 gates + user override.
+    """Evaluate the gates + user override.
 
-    Returns decision=reuse only if ALL 5 gates pass AND user did not
+    Returns decision=reuse only if ALL gates pass AND user did not
     force refresh. Gate names are kept pure (never includes
     "user_override") — override is a separate channel in the return.
     """
@@ -198,8 +201,9 @@ def decide_events_reuse(
     else:
         gates_failed.append("estimates")
 
-    # Gate 3: no new catalysts in window
-    if not inputs.new_catalysts_in_window:
+    # Gate 3: no new catalysts in window. The classifier's list is the only
+    # source, so without a usable one nobody has looked.
+    if inputs.classifier_input_healthy and not inputs.new_catalysts_in_window:
         gates_passed.append("catalysts")
     else:
         gates_failed.append("catalysts")
@@ -218,9 +222,9 @@ def decide_events_reuse(
     else:
         gates_failed.append("ceiling_7d")
 
-    # Gate 6: no new fiscal quarter reported since the prior thesis run.
-    # A newer 10-Q period or earnings report after the events anchor means the
-    # reused (pre-print) events.json predates it. decide_bq_tier already forces
+    # Gate 6: no new fiscal quarter reported since the prior events were written.
+    # A newer 10-Q period or earnings report than in the data they were written
+    # from means that they predate it. decide_bq_tier already forces
     # the BQ `full` tier on new_financial_period / new_earnings_release; the
     # events-reuse path previously lacked the analogous gate, so a thesis run a
     # few days after an earnings print could reuse pre-print events whenever
@@ -231,6 +235,10 @@ def decide_events_reuse(
         gates_passed.append("new_quarter")
     else:
         gates_failed.append("new_quarter")
+
+    # Gate 7: a question the prior run did not search stays open for every
+    # thesis that carries its events forward.
+    (gates_failed if inputs.unsearched else gates_passed).append("searched")
 
     override_reason = "user_force_refresh" if inputs.user_force_refresh else None
     decision = "reuse" if (not gates_failed and not override_reason) else "rerun"
@@ -371,9 +379,8 @@ def _cli():
     if args.cmd == "decide-bq-tier":
         report_dir = Path(args.report_dir)
         prior_dir = Path(args.prior_dir) if args.prior_dir else None
-        cls_path = Path(args.classifier_output) if args.classifier_output else None
-        if cls_path and not cls_path.exists():
-            cls_path = None
+        # A first run runs no classifier.
+        cls_path = Path(args.classifier_output) if prior_dir and args.classifier_output else None
         try:
             inputs = build_bq_tier_inputs(
                 report_dir=report_dir,
@@ -400,9 +407,8 @@ def _cli():
         from scripts.delta.probe_inputs import build_events_reuse_inputs
         report_dir = Path(args.report_dir)
         prior_thesis_dir = Path(args.prior_thesis_dir) if args.prior_thesis_dir else None
-        cls_path = Path(args.classifier_output) if args.classifier_output else None
-        if cls_path and not cls_path.exists():
-            cls_path = None
+        cls_path = (Path(args.classifier_output)
+                    if prior_thesis_dir and args.classifier_output else None)
         try:
             inputs, anchor = build_events_reuse_inputs(
                 report_dir=report_dir,

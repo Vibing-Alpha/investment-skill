@@ -31,11 +31,12 @@ is visible from turn 1.
 3. Treasury tenor suffix must match source ticker: `^FVX` → `us_5y`,
    NEVER `us_2y` (HIGH-4 historical bug).
 4. DL3c — post-FX-converted rows tag `currency = "USD"` AND set internal
-   `_pre_conversion_currency` (write-only tag, NEVER read in production —
-   Pattern AD HIGH). Money fields keep their canonical names (no
-   `_usd` suffix); USD status is conveyed via the row tag + artifact-root
-   `currency_conversion` cert OR the absence of cert with
-   `_dl3c_version: 1` marker (invariant 7).
+   `_pre_conversion_currency` (write-only tag, never read in production,
+   with one exception named in `rules/units.md` — Pattern AD HIGH). Money fields keep their canonical names (no
+   `_usd` suffix). The currency of a statement amount is `currency` on its
+   row, unless a mixed-currency marker (`currency_consistency`) says otherwise;
+   a `_dl3c_version: 1` artifact without a cert converted nothing, which
+   says nothing about the rows.
 
 ## Enforcement
 

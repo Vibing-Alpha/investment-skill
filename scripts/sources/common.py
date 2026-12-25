@@ -934,8 +934,8 @@ FMP_POLICY = HttpPolicy(
     max_decompressed_bytes=64 * 1024 * 1024,
 )
 
-# ISS-177 (Loop23 cycle 1 fresh-session-10): Finnhub fallback in
-# financial_datasets._fetch_news_finnhub used safe_urlopen +
+# ISS-177 (Loop23 cycle 1 fresh-session-10): the Finnhub call, now
+# financial_datasets.finnhub_rows, used safe_urlopen +
 # DEFAULT_POLICY (no host pin). Add a dedicated policy so the fallback
 # can switch from urllib.urlopen → http_get / safe_http_get_json with
 # proper host + scheme constraints.

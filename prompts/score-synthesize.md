@@ -28,7 +28,8 @@ tier_context:
   today_et: <YYYY-MM-DD, today's date in US Eastern time>
   bq_score_overall: <the one-decimal BQ score scripts/assemble.py will store>
   prior_synthesis_path: <path to prior synthesis.json, or null>
-  low_signal_news_count: <int|null>    # 0 on a first run; null = classifier output unusable
+  news_since_date: <YYYY-MM-DD|null>   # start of the news window this run read whole; null = none
+  low_signal_news_count: <int|null>    # 0 on a first run; null = news window unknown
   low_signal_headlines: [...]|null     # [] on a first run; null = unknown, never "no news"
   dimensions_copied: [list]            # e.g. ["fundamental"] on partial, all three on no_op
 ```
@@ -69,12 +70,18 @@ the tag to copy, the claim does not belong in synthesis.
 Reconsider `watchlist_recommendation`, `conviction`, and the `thesis`
 sentence in light of the fresh dims (forward + industry), but preserve
 the fundamental dim's perspective if it's in `dimensions_copied`.
+When an event after a copied dimension's `_source_date` changes what it measures
+(debt, cash, capital spending, customer mix), say so in `contradictions`, with
+that `_source_date`.
 
 **On `no_op` tier**: do NOT re-derive scores, thesis, strengths, risks
 or key_metrics. Read from `prior_synthesis_path` and:
 
 - Copy verbatim: `watchlist_recommendation`, `conviction`, `thesis`,
-  `key_strengths`, `key_risks`, `contradictions`, `key_metrics`.
+  `key_strengths`, `key_risks`, `contradictions`, `key_metrics`. When the prior
+  prose is not English, translate it: change no number, name or source tag.
+- Do not copy `freshness_interpretation`: write it from this run's
+  `data/00_validation.json`, or omit it.
 - If the copied `watchlist_recommendation` is outside the §3 band of
   `tier_context.bq_score_overall` and the prior thesis states no override,
   name the mismatch in `delta_note`; the next full run resolves it.
@@ -95,12 +102,15 @@ saying what this run observed and what it changed.
 - First run (`prior_synthesis_path: null`): say it is the initial analysis.
 - `full` / `partial`: say whether this was a full or a partial rescoring
   and whether the recommendation or conviction moved against
-  `prior_synthesis_path`.
-- `no_op`: say what was observed and why the view is unchanged.
+  `prior_synthesis_path`. When that file is missing or unreadable, compare
+  with the `synthesis` object of `bq_analysis.json` in the same directory;
+  when that is missing too, say that no comparison was possible.
+- `no_op`: say what was observed and why the view is unchanged. News was read
+  back to `news_since_date` only; claim no earlier date.
 
 ```json
 {
-  "delta_note": "No material news or filings since <YYYY-MM-DD prior full/partial date>; view unchanged."
+  "delta_note": "No material news or filings since <news_since_date>; view unchanged."
 }
 ```
 
@@ -158,11 +168,16 @@ is `add`).
 | [5.0, 6.5) | `monitor` | Upgrade to add if ANY ONE dimension is genuinely high-conviction strong — roughly an 8+ / high-quality score on that dimension, NOT merely above-average — via OR-logic: forward trajectory strongly positive, OR industry position clearly advantaged (durable moat / structural leadership), OR current fundamentals clearly superior (high-quality, not merely profitable/stable). A single qualifying dimension admits to the pool even when the blended average sits in monitor range — do NOT require all three. When upgrading on one dimension, state explicitly which other dimensions remain weak and why they don't block admission. Keep `monitor` if no single dimension clears the ~8+ bar. |
 | [0, 5.0) | `pass` | Upgrade to monitor only with clear turnaround evidence |
 
+Never give `strong_add`, by default or by upgrade, while a score rests on statements
+that a caveat calls unreliable; that also counts as sparse data in section 4.
+
 ### 4. Determine Conviction
 
 Conviction reflects how CERTAIN you are about the BQ assessment, not how good
 the company is. A company can have high BQ with low conviction (great business
 but data is sparse) or low BQ with high conviction (clearly deteriorating).
+An open question in a dimension's `data_quality_caveats` that could
+change a score counts as sparse data.
 
 - **high**: All three dimensions tell a consistent story, evidence is strong,
   no major contradictions, data is fresh
@@ -342,8 +357,11 @@ Fields read from the `currency_conversion` block:
 - `source_currency` — ISO 4217 (e.g. `JPY`, `EUR`)
 - `fx_source` — producer identifier (e.g. `yfinance:JPY=X`)
 
-When the block is absent (USD-native or legacy pre-DL3c), DO NOT render any
-currency note. Absence ⇔ usd_native by contract.
+When the block is absent, DO NOT render that note. Absence says nothing
+about the currency of the statements: that is `currency` on the rows of
+`02_financial_data.json`. The dimension files name a currency other than USD
+beside the amount: keep it beside every statement amount you quote (`¥3.76T`,
+`JPY 3.76T`), never `$`.
 
 The cert block is propagated by `scripts/assemble.py` (§3.7.4) from any
 `post_dl3c_usd_converted` input artifact; consumers of this prompt read it
